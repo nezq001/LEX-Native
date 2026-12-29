@@ -53,7 +53,7 @@ pub(crate) fn is_stop(text: &str, contextual: bool) -> bool {
     };
     let cancel = matches!(
         first.as_str(),
-        "стоп" | "stop" | "отмена" | "отмени" | "останови"
+        "стоп" | "stop" | "отмена" | "отмени" | "останови" | "остановись"
     );
     cancel
         && (rest.is_empty()
@@ -758,6 +758,8 @@ mod tests {
         assert!(is_stop("Stop?", true));
         assert!(is_stop("отмени действие", true));
         assert!(!is_stop("стоп, а какой сегодня день?", true));
+        assert!(is_stop("Остановись!", false));
+        assert!(!is_stop("Что означает слово стоп?", false));
         assert!(!is_stop("останови музыку", true));
     }
 

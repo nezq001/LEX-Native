@@ -40,6 +40,7 @@ use windows::{
 };
 
 const MICROPHONE: usize = 401;
+const CAPSULE_DISPLAY: usize = 502;
 const HOTKEY: usize = 402;
 const RECORD_HOTKEY: usize = 424;
 const SAVE: usize = 404;
@@ -142,6 +143,7 @@ fn feedback_top(category: usize) -> i32 {
     match category {
         0 => 412,
         1 => 309,
+        5 => 390,
         _ => 284,
     }
 }
@@ -156,7 +158,7 @@ fn content_end(category: usize, shortcuts: i32, import: i32, feedback: bool) -> 
         1 => 303,
         2 => 249,
         4 => (196 + shortcuts).max(194),
-        5 => 300,
+        5 => 382,
         6 => (202 + import).max(200),
         _ => 162,
     }
@@ -286,6 +288,7 @@ mod palette_tests {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default)]
 pub(crate) struct Settings {
+    pub capsule_display: String,
     pub microphone: Option<String>,
     pub hotkey: String,
     pub interrupt_in_headphones: bool,
@@ -296,6 +299,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             microphone: None,
+            capsule_display: String::new(),
             hotkey: "Right Alt".into(),
             interrupt_in_headphones: false,
             voice_session_seconds: 12,
@@ -386,6 +390,8 @@ struct Panel {
     feedback: Feedback,
     microphones: Vec<String>,
     mic: HWND,
+    display: HWND,
+    displays: Vec<String>,
     headphones: HWND,
     speech: HWND,
     models: crate::model_packs::Store,
@@ -659,6 +665,17 @@ pub(crate) fn embed(
             0,
             Voice,
             [16, 48, 170, 24],
+        );
+        let display = control(
+            w!("COMBOBOX"),
+            w!(""),
+            WINDOW_STYLE(CBS_DROPDOWNLIST as u32)
+                | WS_VSCROLL
+                | WS_TABSTOP
+                | controls::combo_style(),
+            CAPSULE_DISPLAY as isize,
+            Voice,
+            [0, 0, 1, 1],
         );
         let mic = control(
             w!("COMBOBOX"),
@@ -952,6 +969,7 @@ pub(crate) fn embed(
         );
         if [
             mic,
+            display,
             headphones,
             speech,
             session_timeout,
@@ -983,6 +1001,61 @@ pub(crate) fn embed(
                 microphones.push(name.clone());
             }
         }
+        let mut displays = Vec::new();
+        let mut add_display = |device: String, caption: &str| {
+            let index = SendMessageW(
+                display,
+                CB_ADDSTRING,
+                WPARAM(0),
+                LPARAM(wide(caption).as_ptr() as isize),
+            )
+            .0;
+            if index >= 0 {
+                displays.insert(index as usize, device);
+            }
+        };
+        add_display(String::new(), "Капсула · На экране запуска");
+        add_display("active".into(), "Капсула · Следовать за активным окном");
+        for (i, monitor) in lex_capsule::monitors()
+            .unwrap_or_default()
+            .into_iter()
+            .enumerate()
+        {
+            if let Some(device) = monitor.device_name() {
+                let number = device
+                    .trim_start_matches(r"\\.\DISPLAY")
+                    .parse::<usize>()
+                    .unwrap_or(i + 1);
+                let primary = if monitor.primary {
+                    " · основной"
+                } else {
+                    ""
+                };
+                add_display(
+                    device,
+                    &format!(
+                        "Капсула · Экран {number} · {}×{}{primary}",
+                        monitor.right - monitor.left,
+                        monitor.bottom - monitor.top
+                    ),
+                );
+            }
+        }
+        let selection = displays
+            .iter()
+            .position(|id| id == &settings.capsule_display)
+            .unwrap_or_else(|| {
+                let index = displays.len();
+                SendMessageW(
+                    display,
+                    CB_ADDSTRING,
+                    WPARAM(0),
+                    LPARAM(wide("Капсула · Выбранный экран отключён").as_ptr() as isize),
+                );
+                displays.push(settings.capsule_display.clone());
+                index
+            });
+        SendMessageW(display, CB_SETCURSEL, WPARAM(selection), LPARAM(0));
         let add = |text: &str| {
             SendMessageW(
                 mic,
@@ -1027,6 +1100,7 @@ pub(crate) fn embed(
             );
         }
         controls::install_combo(mic);
+        controls::install_combo(display);
         for field in [key, session_timeout, palette_key, file] {
             controls::install_edit(field);
         }
@@ -1061,6 +1135,8 @@ pub(crate) fn embed(
             feedback,
             microphones,
             mic,
+            display,
+            displays,
             headphones,
             speech,
             models,
@@ -1266,11 +1342,12 @@ impl Panel {
                         (1, 0) if y == 153 => Some([12, 183, w, 24]),
                         (1, SESSION_SLIDER) => Some([12, 216, w - 84, 33]),
                         (1, SESSION_NUMBER) => Some([w - 56, 216, 66, 33]),
-                        (1 | 2 | 4, SAVE) => Some([
+                        (1 | 2 | 4 | 5, SAVE) => Some([
                             12,
                             match self.category {
                                 1 => 267,
                                 4 => 124,
+                                5 => 350,
                                 _ => 217,
                             },
                             130,
@@ -1285,6 +1362,7 @@ impl Panel {
                         (5, APPEARANCE_OPTIONS) => Some([12, 88, w, 64]),
                         (5, WINDOWS_MOTION) => Some([12, 162, w, 64]),
                         (5, WINDOWS_SCALE) => Some([12, 236, w, 64]),
+                        (5, CAPSULE_DISPLAY) => Some([12, 310, w, 210]),
                         (6, CHECK_UPDATES) => Some([12, 88, col, 42]),
                         (6, ABOUT) => Some([24 + col, 88, col, 42]),
                         (6, IMPORT_SECTION) => Some([12, 168, w, 32]),
@@ -1559,6 +1637,13 @@ impl Panel {
                 };
                 let index = unsafe { SendMessageW(self.mic, CB_GETCURSEL, WPARAM(0), LPARAM(0)).0 };
                 let settings = Settings {
+                    capsule_display: self
+                        .displays
+                        .get(unsafe {
+                            SendMessageW(self.display, CB_GETCURSEL, WPARAM(0), LPARAM(0)).0
+                        } as usize)
+                        .cloned()
+                        .unwrap_or_default(),
                     microphone: usize::try_from(index - 1)
                         .ok()
                         .and_then(|index| self.microphones.get(index))
@@ -1807,7 +1892,7 @@ fn browse(owner: HWND, field: HWND) {
 
 unsafe extern "system" fn window_proc(window: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     let panel = unsafe { GetWindowLongPtrW(window, GWLP_USERDATA) } as *mut Panel;
-    if w.0 == MICROPHONE && l.0 != 0 {
+    if matches!(w.0, MICROPHONE | CAPSULE_DISPLAY) && l.0 != 0 {
         match msg {
             WM_MEASUREITEM => unsafe {
                 let item = &mut *(l.0 as *mut MEASUREITEMSTRUCT);

@@ -121,6 +121,17 @@ impl Monitor {
                 == (other.left, other.top, other.right, other.bottom)
     }
 
+    pub fn device_name(self) -> Option<String> {
+        let mut info = MONITORINFOEXW::default();
+        info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+        // SAFETY: cbSize describes the full structure, whose first member is MONITORINFO.
+        if !unsafe { GetMonitorInfoW(HMONITOR(self.handle), &mut info.monitorInfo) }.as_bool() {
+            return None;
+        }
+        let end = info.szDevice.iter().position(|&unit| unit == 0)?;
+        String::from_utf16(&info.szDevice[..end]).ok()
+    }
+
     pub fn foreground(self) -> Self {
         unsafe {
             let Some(window) = foreground_app() else {

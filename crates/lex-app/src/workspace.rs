@@ -20,6 +20,7 @@ use lex_capsule::motion::{elapsed, Spring, Tween, FAST};
 use lex_llm::Message;
 use std::{
     cell::Cell,
+    collections::VecDeque,
     io,
     ops::Range,
     path::{Path, PathBuf},
@@ -48,6 +49,7 @@ use windows::{
 };
 
 const SEND: usize = 301;
+const STOP_REPLY: usize = 439;
 const COPY_REPLY: usize = 307;
 const COPY_RESET_TIMER: usize = 8;
 const NEW: usize = 302;
@@ -369,10 +371,12 @@ struct Snapshot {
     status: String,
     spoken: String,
     spoken_word: Option<Range<usize>>,
+    queued: usize,
     busy: bool,
 }
 
 pub(crate) struct Workspace {
+    queued: VecDeque<String>,
     history: crate::dialogue_context::Service,
     path: PathBuf,
     view: View,
@@ -390,6 +394,7 @@ impl Workspace {
             sections.palette_revision = sections.palette_revision.wrapping_add(1);
         }
         let workspace = Self {
+            queued: VecDeque::new(),
             history: crate::dialogue_context::Service::open(path.clone()),
             path,
             view,
@@ -401,6 +406,26 @@ impl Workspace {
 
     pub(crate) fn busy(&self) -> bool {
         self.history.busy()
+    }
+
+    pub(crate) fn enqueue(&mut self, text: String) {
+        self.queued.push_back(text);
+        if let Ok(mut view) = self.view.0.lock() {
+            view.queued = self.queued.len();
+            view.busy = true;
+            view.revision = view.revision.wrapping_add(1);
+        }
+    }
+
+    pub(crate) fn has_queue(&self) -> bool {
+        !self.queued.is_empty()
+    }
+
+    pub(crate) fn next_question(&mut self) -> Option<String> {
+        if self.busy() {
+            return None;
+        }
+        self.queued.pop_front()
     }
 
     pub(crate) fn remember_command(&mut self, phrase: String) -> io::Result<()> {
@@ -465,7 +490,9 @@ impl Workspace {
         true
     }
     pub(crate) fn cancel(&mut self) {
-        if self.history.cancel() {
+        let queued = !self.queued.is_empty();
+        self.queued.clear();
+        if self.history.cancel() || queued {
             self.publish("Запрос прерван.");
         }
     }
@@ -565,7 +592,8 @@ impl Workspace {
                 } else {
                     status.into()
                 },
-                busy: self.busy(),
+                busy: self.busy() || self.has_queue(),
+                queued: self.queued.len(),
             };
         }
     }
@@ -578,6 +606,26 @@ fn crlf(text: &str) -> String {
 #[cfg(test)]
 mod history_presenter_tests {
     use super::*;
+
+    #[test]
+    fn questions_wait_for_completion_and_cancel_clears_the_queue() {
+        let profile = crate::test_profile::TestProfile::new();
+        let view = View::default();
+        let mut chat = Workspace::open(profile.path().join("conversations.json"), view.clone());
+        chat.begin("Первый".into(), true);
+        chat.stream("Начало");
+        chat.enqueue("Второй".into());
+        chat.enqueue("Третий".into());
+        assert!(chat.next_question().is_none());
+        assert!(view.0.lock().unwrap().draft.contains("Начало"));
+        assert!(chat.finish("Целый ответ"));
+        assert_eq!(chat.next_question().as_deref(), Some("Второй"));
+        chat.begin("Второй".into(), true);
+        assert_eq!(view.0.lock().unwrap().queued, 1);
+        chat.cancel();
+        assert!(chat.next_question().is_none());
+        assert_eq!(view.0.lock().unwrap().queued, 0);
+    }
 
     #[test]
     fn dialogue_context_presenter_keeps_stream_cancel_and_selection_feedback() {
@@ -613,7 +661,7 @@ struct Panel {
     view: View,
     sender: UnboundedSender<Command>,
     controls: [HWND; 7],
-    compose_tools: [HWND; 3],
+    compose_tools: [HWND; 4],
     palette_controls: [HWND; 3],
     palette_items: Vec<palette::Item>,
     palette_rows: Vec<usize>,
@@ -1129,6 +1177,12 @@ pub(crate) fn show(
                 w!("Вставить упоминание"),
                 button,
                 COMPOSE_MENTION,
+            ),
+            (
+                w!("BUTTON"),
+                w!("Остановить ответ и очистить очередь"),
+                button | WS_DISABLED,
+                STOP_REPLY,
             ),
         ]
         .map(create);
@@ -2613,9 +2667,9 @@ impl Panel {
                     if home { 36 } else { 33 },
                 ),
                 (
-                    composer_left + if home { 132 } else { 119 },
+                    composer_left + if home { 171 } else { 153 },
                     composer + 57 + extra,
-                    composer_width - if home { 204 } else { 190 },
+                    (composer_width - if home { 243 } else { 224 }).max(0),
                     17,
                 ),
                 (
@@ -3621,6 +3675,7 @@ impl Panel {
                 self.transcript = transcript.into_owned();
             }
             let spoken;
+            let queued;
             let status = if reading {
                 spoken = format!(
                     "{}{}",
@@ -3628,6 +3683,9 @@ impl Panel {
                     view.spoken.replace(['\r', '\n', '\t'], " ")
                 );
                 &spoken
+            } else if view.queued > 0 {
+                queued = format!("В очереди: {}", view.queued);
+                &queued
             } else if view.busy {
                 &view.status
             } else if let Some(result) = &self.result_notice {
@@ -3650,14 +3708,7 @@ impl Panel {
             let _ = SetWindowTextW(self.controls[5], PCWSTR(wide(status).as_ptr()));
             if self.status_active != view.busy {
                 self.status_active = view.busy;
-                let _ = SetWindowTextW(
-                    self.controls[4],
-                    if view.busy {
-                        w!("Остановить")
-                    } else {
-                        w!("Отправить")
-                    },
-                );
+                let _ = EnableWindow(self.compose_tools[3], view.busy);
             }
             for index in [0, 1] {
                 let _ = windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow(
@@ -3665,7 +3716,7 @@ impl Panel {
                     !view.busy,
                 );
             }
-            self.sync_send_button(view.busy);
+            self.sync_send_button();
         }
     }
 
@@ -3690,8 +3741,8 @@ impl Panel {
         }
     }
 
-    fn sync_send_button(&self, busy: bool) {
-        let enabled = busy || unsafe { GetWindowTextLengthW(self.controls[3]) } > 0;
+    fn sync_send_button(&self) {
+        let enabled = unsafe { GetWindowTextLengthW(self.controls[3]) } > 0;
         if unsafe { IsWindowEnabled(self.controls[4]).as_bool() } != enabled {
             unsafe {
                 let _ = windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow(
@@ -4492,8 +4543,7 @@ impl Panel {
                 return self.close_palette(window, PaletteExit::Back);
             }
             (305, n) if n == EN_CHANGE as usize => {
-                let busy = self.view.0.lock().map_or(true, |view| view.busy);
-                self.sync_send_button(busy);
+                self.sync_send_button();
                 unsafe {
                     let _ = PostMessageW(window, MENTION_UPDATE, WPARAM(0), LPARAM(0));
                     let _ = PostMessageW(window, COMPOSER_REFLOW, WPARAM(0), LPARAM(0));
@@ -4540,6 +4590,7 @@ impl Panel {
                     };
                     unsafe {
                         let _ = SetWindowTextW(self.controls[3], sample);
+                        self.sync_send_button();
                         let _ = SetFocus(self.controls[3]);
                     }
                     return;
@@ -4667,11 +4718,11 @@ impl Panel {
                 };
                 Input::Select(chat)
             }
+            (STOP_REPLY, 0) => {
+                let _ = self.sender.send(Command::CancelWorkspace);
+                return;
+            }
             (SEND, 0) => {
-                if self.view.0.lock().is_ok_and(|view| view.busy) {
-                    let _ = self.sender.send(Command::CancelWorkspace);
-                    return;
-                }
                 let mut buffer = [0u16; 1201];
                 let len = unsafe { GetWindowTextW(self.controls[3], &mut buffer) }.max(0) as usize;
                 let text = String::from_utf16_lossy(&buffer[..len]).trim().to_owned();
@@ -4686,6 +4737,7 @@ impl Panel {
         if self.sender.send(Command::Workspace(action)).is_ok() && clear {
             unsafe {
                 let _ = SetWindowTextW(self.controls[3], w!(""));
+                self.sync_send_button();
                 let _ = PostMessageW(window, MENTION_UPDATE, WPARAM(0), LPARAM(0));
                 let _ = PostMessageW(window, COMPOSER_REFLOW, WPARAM(0), LPARAM(0));
             }
@@ -4812,6 +4864,13 @@ pub(crate) fn navigation_key(window: HWND, message: &MSG) -> bool {
         }
         if message.wParam.0 == usize::from(VK_RETURN.0) && GetParent(message.hwnd) == window {
             let id = GetDlgCtrlID(message.hwnd) as usize;
+            if id == 305 && GetKeyState(i32::from(VK_SHIFT.0)) >= 0 {
+                let send = GetDlgItem(window, SEND as i32);
+                if message.lParam.0 & (1 << 30) == 0 && IsWindowEnabled(send).as_bool() {
+                    SendMessageW(send, BM_CLICK, WPARAM(0), LPARAM(0));
+                }
+                return true;
+            }
             if is_navigation_button(id)
                 || matches!(
                     id,
@@ -4823,6 +4882,7 @@ pub(crate) fn navigation_key(window: HWND, message: &MSG) -> bool {
                         | MUSIC_PREVIOUS
                         | MUSIC_NEXT
                         | SEND
+                        | STOP_REPLY
                         | GOO_TOGGLE
                         | DICTATION_COPY
                         | COPY_REPLY
@@ -5364,7 +5424,11 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, w: WPARAM, l: LPAR
                     messages::draw_new_conversation(item, state.chat_rail(scale));
                 } else if matches!(
                     item.CtlID as usize,
-                    SEND | COPY_REPLY | COMPOSE_ADD | COMPOSE_COMMAND | COMPOSE_MENTION
+                    SEND | STOP_REPLY
+                        | COPY_REPLY
+                        | COMPOSE_ADD
+                        | COMPOSE_COMMAND
+                        | COMPOSE_MENTION
                 ) {
                     let id = item.CtlID as usize;
                     let card = if id == COPY_REPLY {
@@ -5382,7 +5446,6 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, w: WPARAM, l: LPAR
                     );
                     messages::draw_chat_action(
                         item,
-                        state.status_active,
                         state.page == Page::Home,
                         state.copy_feedback.amount(),
                     );

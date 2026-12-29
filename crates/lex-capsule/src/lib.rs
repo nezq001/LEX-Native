@@ -114,6 +114,7 @@ enum Update {
     FinalTranscript(String),
     Answer(String),
     Visualizer(bool),
+    Display(String),
     Track(Option<media::Track>),
     Lyrics(String, lyrics::Reply),
     Volume(Option<u8>),
@@ -180,6 +181,12 @@ impl VoiceCapsule {
     pub fn playback_level(&self, level: f32) {
         if let Some(updates) = &self.updates {
             let _ = updates.send(Update::PlaybackLevel(level));
+        }
+    }
+
+    pub fn display(&self, device: &str) {
+        if let Some(updates) = &self.updates {
+            let _ = updates.send(Update::Display(device.to_owned()));
         }
     }
 

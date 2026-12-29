@@ -269,6 +269,9 @@ pub(super) struct ProductionScene {
     capsule: ProductionCapsule,
     overlay: Overlay,
     monitor: Monitor,
+    startup_monitor: Monitor,
+    display: String,
+    display_dirty: bool,
     layout: Layout,
     render_dpi_override: Option<u32>,
     reduced: bool,
@@ -323,7 +326,7 @@ pub(super) struct ProductionScene {
 
 impl ProductionScene {
     pub(super) fn new(reduced: bool) -> SceneResult<Self> {
-        let monitor = *monitors()?.first().ok_or("no monitor")?;
+        let monitor = monitors()?.first().ok_or("no monitor")?.foreground();
         // Exercises the production renderer and hit testing without changing display settings.
         let render_dpi_override = std::env::var("LEX_CAPSULE_TEST_DPI")
             .ok()
@@ -356,6 +359,9 @@ impl ProductionScene {
             capsule,
             overlay,
             monitor,
+            startup_monitor: monitor,
+            display: String::new(),
+            display_dirty: false,
             layout,
             render_dpi_override,
             reduced,
@@ -428,13 +434,29 @@ impl ProductionScene {
         while Overlay::dispatch_messages() {
             let now = Instant::now();
             let display_changed = Overlay::display_changed();
-            if display_changed || now >= self.next_poll {
-                let current = if display_changed {
-                    self.monitor.current()?.unwrap_or(self.monitor)
+            if display_changed || self.display_dirty || now >= self.next_poll {
+                let refresh = display_changed || self.display_dirty;
+                self.display_dirty = false;
+                let current = if self.display == "active" {
+                    let fallback = if refresh {
+                        self.monitor.current()?.unwrap_or(self.monitor)
+                    } else {
+                        self.monitor
+                    };
+                    fallback.foreground()
+                } else if refresh && self.display.is_empty() {
+                    self.startup_monitor.current()?.unwrap_or(self.monitor)
+                } else if refresh {
+                    let screens = monitors()?;
+                    screens
+                        .iter()
+                        .find(|m| m.device_name().as_deref() == Some(self.display.as_str()))
+                        .or_else(|| screens.first())
+                        .copied()
+                        .unwrap_or(self.monitor)
                 } else {
                     self.monitor
-                }
-                .foreground();
+                };
                 let moved = !current.same_display(self.monitor);
                 if display_changed || moved {
                     let dpi = current.effective_dpi().unwrap_or(self.layout.windows_dpi);
@@ -782,6 +804,10 @@ impl ProductionScene {
             Update::Answer(text) if !text.trim().is_empty() => self.answer = text,
             Update::Answer(_) => {}
             Update::Visualizer(enabled) => self.visualizer = enabled,
+            Update::Display(device) => {
+                self.display = device;
+                self.display_dirty = true;
+            }
             Update::Result(..) | Update::Exit => {}
             Update::Track(track) => {
                 if self.track.as_ref().map(Track::key) != track.as_ref().map(Track::key) {

@@ -432,6 +432,97 @@ fn workspace_fit_respects_short_work_area_at_175_and_200_percent() {
 }
 
 #[test]
+#[ignore = "opens an isolated native chat and settings panel"]
+fn windows_chat_live_controls() {
+    let profile = TestProfile::new();
+    let (sender, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let view = View::default();
+    let mut chat = Workspace::open(profile.path().join("conversations.json"), view.clone());
+    let slot = Cell::new(HWND::default());
+    let window = show(
+        HWND::default(),
+        &slot,
+        view,
+        sender.clone(),
+        Updater::new(profile.path().into()),
+        profile.path(),
+    );
+    assert_ne!(window.0, 0);
+    chat.begin("Проверка".into(), true);
+    chat.stream(&"Первая строка.\nВторая строка.\n".repeat(40));
+    pump_for(Duration::from_millis(350));
+    unsafe {
+        let edit = GetDlgItem(window, 305);
+        let button = GetDlgItem(window, SEND as i32);
+        let stop = GetDlgItem(window, STOP_REPLY as i32);
+        assert!(IsWindowVisible(stop).as_bool() && IsWindowEnabled(stop).as_bool());
+        // A multiline edit does not send EN_CHANGE for WM_SETTEXT.
+        SendMessageW(
+            edit,
+            EM_REPLACESEL,
+            WPARAM(1),
+            LPARAM(w!("Следующий вопрос").as_ptr() as isize),
+        );
+        assert!(IsWindowEnabled(button).as_bool());
+        let mut key = MSG {
+            hwnd: edit,
+            message: WM_KEYDOWN,
+            wParam: WPARAM(VK_RETURN.0 as usize),
+            ..Default::default()
+        };
+        assert!(navigation_key(window, &key));
+        key.lParam = LPARAM(1 << 30);
+        assert!(navigation_key(window, &key));
+        assert!(
+            matches!(rx.try_recv(),Ok(Command::Workspace(Input::Send(t))) if t=="Следующий вопрос")
+        );
+        assert!(rx.try_recv().is_err());
+        assert_eq!(GetWindowTextLengthW(edit), 0);
+        assert!(!IsWindowEnabled(button).as_bool());
+        let editor = GetDlgItem(window, 304);
+        for direction in [SB_PAGEUP, SB_LINEUP, SB_PAGEDOWN, SB_PAGEUP] {
+            SendMessageW(editor, WM_VSCROLL, WPARAM(direction.0 as usize), LPARAM(0));
+            let mut invalid = RECT::default();
+            let mut client = RECT::default();
+            GetClientRect(editor, &mut client).unwrap();
+            assert!(GetUpdateRect(editor, Some(&mut invalid), false).as_bool());
+            assert_eq!(invalid, client);
+            pump_for(Duration::from_millis(40));
+        }
+        SendMessageW(stop, BM_CLICK, WPARAM(0), LPARAM(0));
+        assert!(matches!(rx.try_recv(), Ok(Command::CancelWorkspace)));
+        let settings = crate::input_settings::embed(
+            window,
+            HWND::default(),
+            profile.path(),
+            sender,
+            Default::default(),
+            true,
+            crate::model_packs::Store::new(profile.path(), profile.path()),
+        );
+        SendMessageW(window, SELECT_PAGE, WPARAM(109), LPARAM(settings.0));
+        SendMessageW(settings, WM_COMMAND, WPARAM(445), LPARAM(0));
+        pump_for(Duration::from_millis(250));
+        let display = GetDlgItem(settings, 502);
+        assert!(IsWindowVisible(display).as_bool());
+        assert!(SendMessageW(display, CB_GETCOUNT, WPARAM(0), LPARAM(0)).0 >= 3);
+        for index in [1, 2, 0] {
+            SendMessageW(display, CB_SETCURSEL, WPARAM(index), LPARAM(0));
+            SendMessageW(settings, WM_COMMAND, WPARAM(404), LPARAM(0));
+            let Ok(Command::InputSettings(selected)) = rx.try_recv() else {
+                panic!("display settings not sent")
+            };
+            match index {
+                0 => assert!(selected.capsule_display.is_empty()),
+                1 => assert_eq!(selected.capsule_display, "active"),
+                _ => assert!(selected.capsule_display.starts_with(r"\\.\DISPLAY")),
+            }
+        }
+        DestroyWindow(window).unwrap();
+    }
+}
+
+#[test]
 #[ignore = "opens a disposable native workspace in a 1080p-sized work area"]
 fn windows_workspace_fits_short_work_area_at_high_dpi() {
     let profile = TestProfile::new();

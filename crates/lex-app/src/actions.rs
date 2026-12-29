@@ -552,6 +552,12 @@ pub(crate) fn is_dictation_verb(verb: &str) -> bool {
     matches!(verb, "напиши" | "продиктуй")
 }
 
+pub(crate) fn local_time() -> String {
+    // The binding supplies the output buffer and returns SYSTEMTIME by value.
+    let now = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+    format!("Сейчас {:02}:{:02}.", now.wHour, now.wMinute)
+}
+
 pub(crate) fn asks_local_time(normalized: &str) -> bool {
     matches!(
         normalized,
@@ -767,11 +773,7 @@ impl Actions {
         let normalized = clean.to_lowercase().replace('ё', "е");
         let normalized = normalized.as_str();
         let response = match normalized {
-            _ if asks_local_time(normalized) => {
-                // The binding supplies the output buffer and returns SYSTEMTIME by value.
-                let now = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
-                format!("Сейчас {:02}:{:02}.", now.wHour, now.wMinute)
-            }
+            _ if asks_local_time(normalized) => local_time(),
             "что у меня открыто" | "покажи окна" | "список окон" =>
             {
                 let result = self.session.voice(Call::WindowsList(Empty {}))?;

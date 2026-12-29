@@ -20,7 +20,7 @@ use windows::Win32::{
 
 use super::{
     COMPOSE_ADD, COMPOSE_COMMAND, COMPOSE_MENTION, COPY_REPLY, FIELD, PICK, POSITION_REPLY_ACTIONS,
-    SEND,
+    SEND, STOP_REPLY,
 };
 use windows::core::{w, PCWSTR};
 
@@ -256,6 +256,8 @@ unsafe extern "system" fn editor_proc(
             }
             WM_MOUSEWHEEL | WM_VSCROLL | WM_KEYUP => {
                 let result = DefSubclassProc(window, message, w, l);
+                // RichEdit scrolls existing pixels, but the backdrop and bubbles are composited.
+                let _ = InvalidateRect(window, None, false);
                 let _ = PostMessageW(
                     GetParent(window),
                     POSITION_REPLY_ACTIONS,
@@ -1350,7 +1352,7 @@ impl CopyFeedback {
     }
 }
 
-pub(super) fn draw_chat_action(item: &DRAWITEMSTRUCT, busy: bool, home: bool, copy: f32) {
+pub(super) fn draw_chat_action(item: &DRAWITEMSTRUCT, home: bool, copy: f32) {
     let id = item.CtlID as usize;
     let dpi = crate::ui_theme::window_dpi(item.hwndItem).max(96) as i32;
     let px = |dip: i32| (dip * dpi + 48) / 96;
@@ -1408,16 +1410,8 @@ pub(super) fn draw_chat_action(item: &DRAWITEMSTRUCT, busy: bool, home: bool, co
     };
 
     match id {
-        SEND => draw_icon(
-            dc,
-            icon,
-            if busy {
-                include_str!("../assets/neat/stop.svg")
-            } else {
-                include_str!("../assets/neat/send.svg")
-            },
-            ink,
-        ),
+        SEND => draw_icon(dc, icon, include_str!("../assets/neat/send.svg"), ink),
+        STOP_REPLY => draw_icon(dc, icon, include_str!("../assets/neat/stop.svg"), ink),
         COPY_REPLY => {
             if caption == "Буфер недоступен" {
                 draw_glyph(dc, icon, "!", ink, item.hwndItem);

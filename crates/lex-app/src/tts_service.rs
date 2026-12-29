@@ -17,6 +17,7 @@ pub(crate) struct Spoken<'a> {
 }
 
 trait Output {
+    fn audible_started(&self) -> bool;
     fn first_output_us(&self) -> Option<u64>;
     fn finished(&mut self) -> AudioResult<bool>;
     fn level(&self) -> f32;
@@ -24,6 +25,9 @@ trait Output {
 }
 
 impl Output for Playback {
+    fn audible_started(&self) -> bool {
+        self.audible_started()
+    }
     fn first_output_us(&self) -> Option<u64> {
         self.first_output_us()
     }
@@ -43,6 +47,7 @@ struct Utterance<P> {
     started: Instant,
     offset: usize,
     chunk_start: usize,
+    visible: usize,
     playback: Option<P>,
     playback_started: Option<Instant>,
     first_audio_us: Option<u64>,
@@ -56,10 +61,19 @@ impl<P: Output> Utterance<P> {
             started,
             offset: 0,
             chunk_start: 0,
+            visible: 0,
             playback: None,
             playback_started: None,
             first_audio_us: None,
             failure: None,
+        }
+    }
+
+    fn visible_len(&self, text: &str) -> usize {
+        if self.enabled {
+            self.visible
+        } else {
+            text.len()
         }
     }
 
@@ -82,6 +96,9 @@ impl<P: Output> Utterance<P> {
         speak: impl FnOnce(&str) -> AudioResult<P>,
     ) -> AudioResult<bool> {
         if let Some(playback) = &mut self.playback {
+            if self.visible < self.offset && playback.audible_started() {
+                self.visible = self.offset;
+            }
             if let Some(first) = playback
                 .first_output_us()
                 .filter(|_| self.first_audio_us.is_none())
@@ -97,6 +114,7 @@ impl<P: Output> Utterance<P> {
             }
             match playback.finished() {
                 Ok(true) => {
+                    self.visible = self.offset;
                     self.playback = None;
                     *echo_until = Instant::now() + Duration::from_millis(250);
                 }
@@ -225,6 +243,11 @@ impl<'a> Service<'a> {
         }
         Ok(complete)
     }
+    pub(crate) fn visible<'t>(&self, text: &'t str) -> &'t str {
+        self.current
+            .as_ref()
+            .map_or(text, |u| &text[..u.visible_len(text)])
+    }
     pub(crate) fn first_audio_us(&self) -> Option<u64> {
         self.current.as_ref()?.first_audio_us
     }
@@ -283,7 +306,19 @@ fn speech_chunk(text: &str, finished: bool) -> Option<usize> {
         if character.is_whitespace() {
             split = Some(index);
         }
-        if index >= 12 && matches!(character, '.' | '!' | '?' | '\n') {
+        if character == '.'
+            && text[..index].ends_with(|c: char| c.is_ascii_digit())
+            && !text[index + 1..].starts_with(char::is_whitespace)
+            && (!finished || index + 1 < text.len())
+        {
+            continue;
+        }
+        if (index >= 12 && matches!(character, '.' | '!' | '?' | '\n'))
+            || (!finished
+                && index >= 48
+                && matches!(character, ',' | ';' | ':')
+                && text[index + 1..].starts_with(char::is_whitespace))
+        {
             return Some(index + character.len_utf8());
         }
     }
@@ -301,6 +336,9 @@ mod tests {
         fail: bool,
     }
     impl Output for Fake {
+        fn audible_started(&self) -> bool {
+            self.first.is_some()
+        }
         fn first_output_us(&self) -> Option<u64> {
             self.first
         }
@@ -325,6 +363,22 @@ mod tests {
             first: Some(10),
             fail: false,
         }
+    }
+    #[test]
+    fn stream_can_start_at_a_complete_clause_but_not_inside_a_number() {
+        let clause = "Когда процессор получает запрос,";
+        assert_eq!(
+            speech_chunk(&format!("{clause} он проверяет"), false),
+            Some(clause.len())
+        );
+        assert_eq!(
+            speech_chunk("Результат вычислений составил 12,34", false),
+            None
+        );
+        assert_eq!(
+            speech_chunk("Результат вычислений составил 12.34", false),
+            None
+        );
     }
     #[test]
     fn waits_for_sentence_and_keeps_utf8_boundaries() {
@@ -367,6 +421,11 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(complete, step == 3);
+            let first = "Это первый фрагмент.";
+            assert_eq!(
+                &text[..speech.visible_len(text)],
+                ["", first, first, text][step]
+            );
         }
         assert_eq!(chunks, ["Это первый фрагмент.", "Второй фрагмент."]);
         assert_eq!(events, 1);

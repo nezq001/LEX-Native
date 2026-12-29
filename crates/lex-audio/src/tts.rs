@@ -152,6 +152,9 @@ impl Piper {
                 OsStr::new("--espeak_data"),
                 espeak_data.as_os_str(),
                 OsStr::new("--output_raw"),
+                // The next phrase has its own startup latency.
+                OsStr::new("--sentence_silence"),
+                OsStr::new("0.05"),
             ],
         )?;
         let mut playback = Playback {

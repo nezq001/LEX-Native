@@ -133,7 +133,9 @@ mod tests {
         service.set_wake(false);
         service.set_visualizer(false);
         service.save_general().unwrap();
-        service.update_input(input("Right Ctrl")).unwrap();
+        let mut selected = input("Right Ctrl");
+        selected.capsule_display = r"\\.\DISPLAY2".into();
+        service.update_input(selected).unwrap();
         let mut restored = Service::open(profile.path().to_owned()).unwrap();
         restored.load_input().unwrap();
         assert!(
@@ -146,6 +148,7 @@ mod tests {
             PerformanceMode::Eco
         ));
         assert_eq!(restored.input().hotkey, "Right Ctrl");
+        assert_eq!(restored.input().capsule_display, r"\\.\DISPLAY2");
         assert_eq!(restored.input().microphone.as_deref(), Some("USB Микрофон"));
         assert_eq!(std::fs::read(archive).unwrap(), b"existing conversations");
     }

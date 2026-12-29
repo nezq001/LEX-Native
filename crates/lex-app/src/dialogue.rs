@@ -271,6 +271,12 @@ impl<'a> Chat<'a> {
         }
     }
 
+    pub(crate) fn display(&self, device: &str) {
+        if let Some(ui) = &self.visuals.ui {
+            ui.display(device);
+        }
+    }
+
     pub(crate) fn visualizer(&self, enabled: bool) {
         if let Some(ui) = &self.visuals.ui {
             ui.visualizer(enabled);
@@ -341,7 +347,11 @@ impl<'a> Chat<'a> {
 
     pub(crate) fn streamed_response(&self) -> Option<(u64, u64, &str)> {
         let turn = self.turn.as_ref()?;
-        Some((turn.id, turn.first_text_us?, &turn.output))
+        let text = self.tts.visible(&turn.output);
+        if text.is_empty() {
+            return None;
+        }
+        Some((turn.id, turn.first_text_us?, text))
     }
 
     pub(crate) fn spoken_chunk(&self) -> Option<crate::tts_service::Spoken<'_>> {
@@ -383,7 +393,7 @@ impl<'a> Chat<'a> {
         let started = Instant::now();
         self.generation_failed = false;
         self.tts.begin(started)?;
-        if outcome == VoiceState::Idle {
+        if outcome == VoiceState::Idle && !self.tts.visible(&text).is_empty() {
             if let Some(ui) = &self.visuals.ui {
                 ui.answer(&text);
             }
@@ -461,7 +471,7 @@ impl<'a> Chat<'a> {
             return Ok(());
         };
         let had_generation = turn.generation.is_some();
-        let previous_len = turn.output.len();
+        let previous_len = self.tts.visible(&turn.output).len();
         for _ in 0..16 {
             let Some(generation) = &mut turn.generation else {
                 break;
@@ -497,11 +507,6 @@ impl<'a> Chat<'a> {
             self.generation_failed = had_generation;
             return Err(io::Error::other("Qwen completed without visible text").into());
         }
-        if turn.first_text_us.is_some() && turn.output.len() != previous_len {
-            if let Some(ui) = &self.visuals.ui {
-                ui.answer(&turn.output);
-            }
-        }
         let complete = self
             .tts
             .poll(&turn.output, turn.generation.is_none(), |total| {
@@ -515,6 +520,14 @@ impl<'a> Chat<'a> {
             } else {
                 VoiceState::Idle
             })?;
+        }
+        let visible = self.tts.visible(&turn.output);
+        if visible.len() != previous_len
+            && (turn.first_text_us.is_some() || turn.outcome == VoiceState::Idle)
+        {
+            if let Some(ui) = &self.visuals.ui {
+                ui.answer(visible);
+            }
         }
         if self.visuals.state == VoiceState::Speaking {
             if let Some(ui) = &self.visuals.ui {
@@ -879,6 +892,10 @@ mod tests {
             let mut chat = Chat::new(Some(&piper));
             chat.reply("Проверим окружение и зависимости. Затем откроем три файла.".into())?;
             assert!(chat.spoken_chunk().is_none());
+            assert!(chat
+                .tts
+                .visible(&chat.turn.as_ref().unwrap().output)
+                .is_empty());
             // A settings change does not retroactively silence an already started reply.
             chat.set_voice(false);
             let deadline = Instant::now() + Duration::from_secs(20);
@@ -897,6 +914,10 @@ mod tests {
             }
             assert!(chat.tts.playing());
             assert!(chat.tts.first_audio_us().unwrap() > 0);
+            assert_eq!(
+                chat.tts.visible(&chat.turn.as_ref().unwrap().output),
+                "Проверим окружение и зависимости."
+            );
             chat.interrupt(VoiceState::Listening).await?;
             assert!(!chat.tts.playing());
             assert!(chat.tts.first_audio_us().is_none());
