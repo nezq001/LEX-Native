@@ -299,6 +299,11 @@ impl Recognizer {
                     if let Ok(text) =
                         worker.recognize_cancellable(command_audio.to_vec(), cancel.clone())
                     {
+                        check_cancelled(&cancel)?;
+                        // Only a final Vosk match plus a second, isolated name can open follow-up.
+                        if wake_only && confirmed_wake && isolated_name(&text) {
+                            return Ok((text, true));
+                        }
                         if let Some(query) = strip_wake_word(&text)
                             .filter(|_| wake_check)
                             .and_then(button_preview_agreement)
@@ -338,7 +343,9 @@ impl Recognizer {
                         }
                         if followup_only
                             && allow_local_recovery
-                            && (agreed_local_followup(&text, &expected) || agrees_cursor(&text))
+                            && (agreed_local_followup(&text, &expected)
+                                || agreed_explanation(&text, &expected)
+                                || agrees_cursor(&text))
                         {
                             return Ok((text, true));
                         }
@@ -863,6 +870,27 @@ fn agrees_with_preview(text: &str, expected: &str) -> bool {
     crate::custom_commands::key(text) == expected
 }
 
+fn isolated_name(text: &str) -> bool {
+    let name = text.trim().trim_end_matches(['.', '!', '?', ',']);
+    name.eq_ignore_ascii_case("lex") || name.to_lowercase() == "лекс"
+}
+
+fn agreed_explanation(text: &str, expected: &str) -> bool {
+    // "Опиши экран …" and other action prefixes must keep the normal verification path.
+    [
+        "расскажи про ",
+        "расскажи о ",
+        "объясни что такое ",
+        "объясни как ",
+        "объясни почему ",
+    ]
+    .iter()
+    .any(|prefix| expected.starts_with(prefix))
+        && expected.chars().all(|c| matches!(c, 'а'..='я' | ' '))
+        && crate::perception::Request::parse(text).is_none()
+        && agrees_with_preview(text, expected)
+}
+
 fn corroborated_followup<'a>(
     command: &'a str,
     vosk_key: &str,
@@ -1280,6 +1308,36 @@ mod button_wake_tests {
 
 #[cfg(test)]
 mod short_wake_tests {
+    #[test]
+    fn warm_recognition_requires_whole_name_or_matching_explanation() {
+        use super::{agreed_explanation, isolated_name};
+        for word in ["Лекс.", "лекс", "LEX!"] {
+            assert!(isolated_name(word));
+        }
+        for other in ["Алекс", "лексика", "Легс", "Лекс, удали", "не Лекс", ""]
+        {
+            assert!(!isolated_name(other));
+        }
+        let prompt = "расскажи про океан";
+        assert!(agreed_explanation("Расскажи про океан.", prompt));
+        assert!(agreed_explanation(
+            "Объясни, что такое кэш.",
+            "объясни что такое кэш"
+        ));
+        let screen = "опиши экран подробнее";
+        assert!(crate::perception::Request::parse(screen).is_some());
+        assert!(!agreed_explanation("Опиши экран подробнее.", screen));
+        assert!(!agreed_explanation("Расскажи про лес.", prompt));
+        for other in [
+            "открой папку фото",
+            "не расскажи про океан",
+            "опиши 3 файла",
+            "объясни кэш",
+        ] {
+            assert!(!agreed_explanation(other, other));
+        }
+    }
+
     #[test]
     fn local_followup_recovery_requires_agreement_and_rejects_other_operations() {
         use super::agreed_local_followup;
