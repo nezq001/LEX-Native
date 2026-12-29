@@ -1,0 +1,8 @@
+{
+  "app_version": "0.5.2",
+  "wake_word": "лекс",
+  "ptt_hotkey": "Right Ctrl",
+  "llm_model": "models/llm/Qwen3-4B-Q4_K_M.gguf",
+  "llm_conversation_model": "",
+  "onboarding_complete": true
+}
