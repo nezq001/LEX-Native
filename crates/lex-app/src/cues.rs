@@ -55,7 +55,8 @@ fn lower_gain(wave: &[u8]) -> Vec<u8> {
         if &chunk[..4] == b"data" {
             if let Some(pcm) = quiet.get_mut(offset + 8..offset + 8 + len) {
                 for sample in pcm.chunks_exact_mut(2) {
-                    let volume = i16::from_le_bytes([sample[0], sample[1]]) / 4;
+                    let volume =
+                        (i32::from(i16::from_le_bytes([sample[0], sample[1]])) * 3 / 4) as i16;
                     sample.copy_from_slice(&volume.to_le_bytes());
                 }
             }

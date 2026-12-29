@@ -154,6 +154,7 @@ pub(crate) struct Service<'a> {
     alignment: Option<read_along::Chunk>,
     enabled: bool,
     current: Option<Utterance<Playback>>,
+    prepared: Option<(String, Option<Playback>)>,
     echo_until: Instant,
     failed: bool,
     error: Option<String>,
@@ -168,6 +169,7 @@ impl<'a> Service<'a> {
             alignment: None,
             enabled: piper.is_some(),
             current: None,
+            prepared: None,
             echo_until: Instant::now(),
             failed: false,
             error: None,
@@ -208,11 +210,17 @@ impl<'a> Service<'a> {
         let aligner = &mut self.aligner;
         let plan = &mut self.alignment_plan;
         let alignment = &mut self.alignment;
+        let prepared = &mut self.prepared;
         let complete =
             current.poll(text, finished, &mut self.echo_until, first_audio, |chunk| {
                 let piper = piper.ok_or_else(|| io::Error::other("speech backend unavailable"))?;
                 *alignment = None;
                 *plan = aligner.as_ref().and_then(|_| read_along::Plan::new(chunk));
+                if let Some((expected, Some(mut playback))) = prepared.take() {
+                    if expected == chunk && playback.release_prepared() {
+                        return Ok(playback);
+                    }
+                }
                 if plan.is_some() {
                     piper.speak_for_alignment(chunk)
                 } else {
@@ -220,6 +228,19 @@ impl<'a> Service<'a> {
                 }
             })?;
         if let Some(playback) = &mut current.playback {
+            if playback.audible_started() && prepared.is_none() {
+                let pending = &text[current.offset..];
+                if let (Some(piper), Some(count)) = (piper, speech_chunk(pending, finished)) {
+                    let chunk = pending[..count].trim();
+                    if !chunk.is_empty() {
+                        // Speculation is optional. On failure, retry normally at the boundary.
+                        *prepared = Some((
+                            chunk.to_owned(),
+                            piper.prepare(chunk, aligner.is_some()).ok(),
+                        ));
+                    }
+                }
+            }
             // Allocate no model and run no decoder on the path to the first audio callback.
             if playback.first_output_us().is_some() {
                 if let (Some(plan), Some(aligner)) = (plan.take(), aligner) {
@@ -233,6 +254,7 @@ impl<'a> Service<'a> {
                 alignment.receive();
             }
         } else {
+            *prepared = None;
             *alignment = None;
             *plan = None;
         }
@@ -288,6 +310,7 @@ impl<'a> Service<'a> {
         playback.is_some_and(|playback| playback.first_output_us().is_some())
     }
     pub(crate) fn stop(&mut self) {
+        self.prepared = None;
         self.alignment_plan = None;
         self.alignment = None;
         self.current = None;

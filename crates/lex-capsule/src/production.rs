@@ -36,6 +36,7 @@ const BODY_TOP: f32 = 10.;
 const CURTAIN_LINGER: Duration = Duration::from_millis(230);
 const CURTAIN_HOVER_DEPTH: f32 = 9.;
 const MAX_TEXT_CARD_HEIGHT: f32 = 65.;
+const MAX_ANSWER_HEIGHT: f32 = 242.;
 const NOTICE_HEIGHT_WITH_GAP: f32 = 37.;
 const CANCEL_SIZE: f32 = 24.;
 const BLINK_TIME: Duration = Duration::from_millis(150);
@@ -497,6 +498,24 @@ impl ProductionScene {
         now: Instant,
         submission: Option<&mut Option<SurfaceSubmission>>,
     ) -> SceneResult<bool> {
+        // Keep the small idle surface. Allocate the taller one once per long answer.
+        let height = if self.capsule.get_answer_visible()
+            && self.capsule.get_answer_content_height() > MAX_TEXT_CARD_HEIGHT
+        {
+            SIZE.1 + (MAX_ANSWER_HEIGHT - MAX_TEXT_CARD_HEIGHT) as u32
+        } else {
+            SIZE.1
+        };
+        let dpi = self.layout.render_dpi;
+        if self.layout.height != (height as f32 * (dpi as f32 / 96.)).round() as u32 {
+            self.layout = Layout::at_dpi(
+                self.monitor,
+                self.layout.windows_dpi,
+                Some(dpi),
+                &self.window,
+                (SIZE.0, height),
+            )?;
+        }
         self.layout.draw(
             &self.window,
             &self.overlay,
@@ -606,6 +625,7 @@ impl ProductionScene {
     fn clear_answer(&mut self) {
         self.answer.clear();
         self.answer_until = None;
+        self.capsule.set_answer_scroll(0.);
     }
 
     fn clear_cancelled_transcript(&mut self, now: Instant) {
@@ -626,24 +646,25 @@ impl ProductionScene {
         }
         let answer = !self.collapsed && !self.answer.is_empty();
         let thinking = !self.collapsed && self.state == VoiceState::Thinking;
-        self.answer_reveal.update(
-            thinking,
-            answer.then(|| prompt_height(&self.answer)),
-            now,
-            dt,
-            self.reduced,
-        );
         if answer && self.capsule.get_answer_text().as_str() != self.answer {
             self.capsule.set_answer_text(self.answer.as_str().into());
         }
+        let content = self.capsule.get_answer_content_height();
+        let height = content.clamp(32., MAX_ANSWER_HEIGHT);
+        self.answer_reveal.update(
+            thinking,
+            answer.then_some(height),
+            now,
+            dt,
+            self.reduced || (answer && self.state == VoiceState::Speaking),
+        );
         self.capsule
             .set_answer_width(self.answer_reveal.width.value.clamp(64., 356.));
-        self.capsule.set_answer_height(
-            self.answer_reveal
-                .height
-                .value
-                .clamp(32., MAX_TEXT_CARD_HEIGHT),
-        );
+        let viewport = self.answer_reveal.height.value.clamp(32., height);
+        self.capsule.set_answer_height(viewport);
+        if answer && self.capsule.get_answer_scroll() + viewport > content {
+            self.capsule.set_answer_scroll((content - viewport).max(0.));
+        }
         self.capsule.set_answer_opacity(if answer {
             self.answer_reveal.text.value.clamp(0., 1.)
         } else {
@@ -1101,6 +1122,23 @@ impl ProductionScene {
             can_show_music && track_available && self.hover && (was_showing_music || open_music);
         let down = self.overlay.pressed_at().map(with_coordinates);
         let wheel = self.overlay.take_wheel();
+        let top = self.capsule.get_transcript_y();
+        let height = self.capsule.get_answer_height();
+        if self.interactive
+            && !passive_fullscreen
+            && self.capsule.get_answer_visible()
+            && dx.abs() < self.capsule.get_answer_width() / 2.
+            && (top..top + height).contains(&dy)
+        {
+            if self.answer_until.is_some() {
+                self.answer_until = Some(now + Duration::from_secs(5));
+            }
+            if wheel != 0 {
+                let max = (self.capsule.get_answer_content_height() - height).max(0.);
+                let scroll = self.capsule.get_answer_scroll() - wheel as f32 * 0.45;
+                self.capsule.set_answer_scroll(scroll.clamp(0., max));
+            }
+        }
         if self.show_music {
             if self.hover && wheel != 0 {
                 if let Some(media) = &self.media {
@@ -1814,6 +1852,52 @@ fn radial(depth: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "opens a real Windows capsule and sends wheel input to its own overlay"]
+    fn windows_long_answer_scroll() {
+        use windows::Win32::{
+            Foundation::{LPARAM, WPARAM},
+            UI::WindowsAndMessaging::{SendMessageW, WM_MOUSEWHEEL},
+        };
+        let mut scene = ProductionScene::new(false).unwrap();
+        scene.next_poll = Instant::now() + Duration::from_secs(20);
+        scene.receive(Update::State(VoiceState::Thinking));
+        scene.update(Instant::now());
+        scene.receive(Update::State(VoiceState::Speaking));
+        let text = "Ответ на вопрос о процессоре и памяти. ".repeat(35);
+        scene.receive(Update::Answer(text.clone()));
+        scene.update(Instant::now());
+        scene.draw(Instant::now(), None).unwrap();
+        let height = scene.capsule.get_answer_height();
+        assert_eq!(height, MAX_ANSWER_HEIGHT);
+        assert_eq!(scene.capsule.get_answer_text().as_str(), text);
+        assert_eq!(scene.capsule.get_answer_opacity(), 1.);
+        let max = scene.capsule.get_answer_content_height() - height;
+        assert!(max > 0.);
+        scene.test_pointer(0., scene.capsule.get_transcript_y() + 45.);
+        for (delta, expected) in [(-12000_i16, max), (12000, 0.)] {
+            unsafe {
+                SendMessageW(
+                    HWND(scene.overlay.hwnd()),
+                    WM_MOUSEWHEEL,
+                    WPARAM((delta as u16 as usize) << 16),
+                    LPARAM(0),
+                );
+            }
+            scene.update(Instant::now());
+            scene.draw(Instant::now(), None).unwrap();
+            assert_eq!(scene.capsule.get_answer_scroll(), expected);
+        }
+        scene.capsule.set_answer_scroll(max + 75.);
+        scene.update(Instant::now());
+        assert_eq!(scene.capsule.get_answer_scroll(), max);
+        scene.receive(Update::State(VoiceState::Listening));
+        scene.update(Instant::now());
+        scene.draw(Instant::now(), None).unwrap();
+        assert!(!scene.capsule.get_answer_visible());
+        assert_eq!(scene.capsule.get_answer_scroll(), 0.);
+    }
 
     #[test]
     #[ignore = "opens production capsule; tests warning rendering and Reduced Motion on Windows"]

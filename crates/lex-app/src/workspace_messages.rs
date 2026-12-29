@@ -257,7 +257,7 @@ unsafe extern "system" fn editor_proc(
             WM_MOUSEWHEEL | WM_VSCROLL | WM_KEYUP => {
                 let result = DefSubclassProc(window, message, w, l);
                 // RichEdit scrolls existing pixels, but the backdrop and bubbles are composited.
-                let _ = InvalidateRect(window, None, false);
+                let _ = RedrawWindow(window, None, None, RDW_INVALIDATE | RDW_UPDATENOW);
                 let _ = PostMessageW(
                     GetParent(window),
                     POSITION_REPLY_ACTIONS,
@@ -434,6 +434,25 @@ fn compose(window: HWND, target: HDC, transcript: &mut Transcript) {
         );
         let _ = FillRect(dc, &r, brush);
         super::paint_transcript_backdrop(window, dc);
+        // RichEdit omits text outside its formatting rectangle, including the
+        // footer reserved for Copy. Clip the cards to the same viewport.
+        let mut viewport = RECT::default();
+        SendMessageW(
+            window,
+            EM_GETRECT,
+            WPARAM(0),
+            LPARAM((&mut viewport as *mut RECT) as isize),
+        );
+        let saved = SaveDC(dc);
+        if saved != 0 && viewport.bottom > viewport.top {
+            let _ = IntersectClipRect(
+                dc,
+                0,
+                viewport.top - px(5),
+                r.right,
+                viewport.bottom + px(5),
+            );
+        }
         let rows = &transcript.rows;
         let first = rows.partition_point(|row| character_position(window, row.end).y + px(27) < 0);
         let home = is_home(window);
@@ -475,6 +494,9 @@ fn compose(window: HWND, target: HDC, transcript: &mut Transcript) {
         let _ = GdiTransparentBlt(
             dc, 0, 0, r.right, r.bottom, source, 0, 0, r.right, r.bottom, FIELD.0,
         );
+        if saved != 0 {
+            let _ = RestoreDC(dc, saved);
+        }
         let _ = BitBlt(target, 0, 0, r.right, r.bottom, dc, 0, 0, SRCCOPY);
         let _ = DeleteObject(brush);
     }

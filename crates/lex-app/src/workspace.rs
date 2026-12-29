@@ -455,7 +455,7 @@ impl Workspace {
     pub(crate) fn stream(&self, answer: &str) {
         if self.busy() {
             if let Ok(mut view) = self.view.0.lock() {
-                let draft = format!("\r\n\r\nLEX\r\n{}", crlf(answer));
+                let draft = crlf(answer);
                 if view.draft != draft {
                     view.draft = draft;
                     view.status = "LEX отвечает…".into();
@@ -492,6 +492,28 @@ impl Workspace {
     pub(crate) fn cancel(&mut self) {
         let queued = !self.queued.is_empty();
         self.queued.clear();
+        if let Some(request) = self.history.pending_request() {
+            let draft = self
+                .view
+                .0
+                .lock()
+                .ok()
+                .map(|view| view.draft.clone())
+                .unwrap_or_default();
+            if !draft.trim().is_empty() {
+                // Keep the visible fragment in history, outside the model's completed turns.
+                self.history.begin(request.to_owned(), false);
+                let suffix = "…\nЗапрос был остановлен";
+                let prefix: String = draft
+                    .trim_end()
+                    .trim_end_matches(['.', '…'])
+                    .chars()
+                    .take(12_000 - suffix.chars().count())
+                    .collect();
+                self.finish(&format!("{prefix}{suffix}"));
+                return;
+            }
+        }
         if self.history.cancel() || queued {
             self.publish("Запрос прерван.");
         }
@@ -606,6 +628,29 @@ fn crlf(text: &str) -> String {
 #[cfg(test)]
 mod history_presenter_tests {
     use super::*;
+
+    #[test]
+    fn cancelled_stream_survives_reload_but_does_not_enter_model_context() {
+        let profile = crate::test_profile::TestProfile::new();
+        let path = profile.path().join("conversations.json");
+        let view = View::default();
+        let mut chat = Workspace::open(path.clone(), view.clone());
+        chat.begin("Планеты".into(), true);
+        chat.stream("Одна\nДве ");
+        chat.enqueue("Пропустить".into());
+        chat.cancel();
+        assert!(!chat.finish("Опоздавший ответ"));
+        assert!(chat.next_question().is_none());
+        let partial = "Одна\r\nДве…\r\nЗапрос был остановлен";
+        assert!(view.0.lock().unwrap().transcript.contains(partial));
+        chat.begin("Время".into(), false);
+        assert!(chat.finish("Сейчас 12:00."));
+        let restored = Workspace::open(path, view.clone());
+        assert!(restored.context().is_empty());
+        let snapshot = view.0.lock().unwrap();
+        assert!(snapshot.transcript.contains(partial));
+        assert!(snapshot.transcript.contains("Сейчас 12:00."));
+    }
 
     #[test]
     fn questions_wait_for_completion_and_cancel_clears_the_queue() {
@@ -2258,7 +2303,7 @@ impl Panel {
             let editor = self.controls[2];
             let button = self.controls[6];
             let start = self.view.0.lock().ok().and_then(|view| {
-                if view.last_reply.is_empty() {
+                if view.busy || view.last_reply.is_empty() {
                     return None;
                 }
                 view.speaker_marks
@@ -3553,7 +3598,7 @@ impl Panel {
             let transcript = if view.draft.is_empty() {
                 std::borrow::Cow::Borrowed(view.transcript.as_str())
             } else {
-                std::borrow::Cow::Owned(format!("{}{}", view.transcript, view.draft))
+                std::borrow::Cow::Owned(format!("{}\r\n\r\nLEX\r\n{}", view.transcript, view.draft))
             };
             if self.transcript != transcript.as_ref()
                 || self.transcript_styles != view.transcript_styles

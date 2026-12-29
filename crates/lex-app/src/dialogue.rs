@@ -523,7 +523,9 @@ impl<'a> Chat<'a> {
         }
         let visible = self.tts.visible(&turn.output);
         if visible.len() != previous_len
-            && (turn.first_text_us.is_some() || turn.outcome == VoiceState::Idle)
+            && (turn.first_text_us.is_some()
+                || turn.outcome == VoiceState::Idle
+                || self.tts.first_audio_us().is_some())
         {
             if let Some(ui) = &self.visuals.ui {
                 ui.answer(visible);
@@ -937,8 +939,28 @@ mod tests {
                 "Следующий ответ без озвучивания"
             );
             chat.set_voice(true);
-            chat.reply("Повторный запуск голоса работает.".into())?;
-            chat.finish().await?;
+            chat.reply_outcome(
+                "Сейчас двенадцать часов. Повторный запуск голоса работает.".into(),
+                VoiceState::Success,
+            )?;
+            let mut first = false;
+            let mut second = false;
+            let deadline = Instant::now() + Duration::from_secs(25);
+            while chat.is_active() {
+                chat.tick()?;
+                if let Some(spoken) = chat.spoken_chunk() {
+                    if spoken.text.starts_with("Сейчас") {
+                        assert!(!second);
+                        first = true;
+                    } else {
+                        assert!(first && spoken.text.starts_with("Повторный"));
+                        second = true;
+                    }
+                }
+                assert!(Instant::now() < deadline);
+                tokio::time::sleep(TICK).await;
+            }
+            assert!(first && second);
             assert!(chat.take_reply().is_some());
             assert!(
                 !chat.available_for_wake(),

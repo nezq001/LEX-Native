@@ -33,6 +33,7 @@ pub struct Piper {
 #[derive(Default)]
 struct State {
     visual_rms: AtomicU32,
+    held: AtomicBool,
     muted: AtomicBool,
     input_done: AtomicBool,
     drained: AtomicBool,
@@ -79,16 +80,21 @@ impl Piper {
     }
 
     pub fn speak(&self, text: &str) -> AudioResult<Playback> {
-        self.start(text, false)
+        self.start(text, false, false)
     }
 
     /// Capture a bounded copy of the real Piper PCM for asynchronous word alignment.
     /// Playback begins immediately and never waits for the alignment consumer.
     pub fn speak_for_alignment(&self, text: &str) -> AudioResult<Playback> {
-        self.start(text, true)
+        self.start(text, true, false)
     }
 
-    fn start(&self, text: &str, alignment: bool) -> AudioResult<Playback> {
+    /// Synthesize one phrase into the bounded buffer without consuming it on the device.
+    pub fn prepare(&self, text: &str, alignment: bool) -> AudioResult<Playback> {
+        self.start(text, alignment, true)
+    }
+
+    fn start(&self, text: &str, alignment: bool, held: bool) -> AudioResult<Playback> {
         // The fixed-size request fits in the 4 KiB stdin pipe, including the newline.
         if text.trim().is_empty() || text.len() > 3000 {
             return Err(io::Error::other("Piper text must contain 1 to 3000 UTF-8 bytes").into());
@@ -101,6 +107,7 @@ impl Piper {
         let output_rate = format.sample_rate().0;
         let (writer, reader) = RingBuffer::new((output_rate / 4) as usize);
         let state = Arc::new(State::default());
+        state.held.store(held, Ordering::Relaxed);
         let (clock_writer, clock) = if alignment {
             let (writer, clock) = timeline::channel(output_rate);
             (Some(writer), Some(clock))
@@ -205,6 +212,28 @@ impl Piper {
 }
 
 impl Playback {
+    pub fn release_prepared(&mut self) -> bool {
+        if !self.state.held.load(Ordering::Acquire)
+            || self.state.muted.load(Ordering::Acquire)
+            || self
+                .child
+                .try_wait()
+                .map_or(true, |status| status.is_some_and(|s| !s.success()))
+            || (self.state.input_done.load(Ordering::Acquire)
+                && self.state.progress_us.load(Ordering::Acquire) == 0)
+        {
+            return false;
+        }
+        self.state
+            .progress_us
+            .store(self.started.elapsed().as_micros() as u64, Ordering::Release);
+        if !matches!(self.finished(), Ok(false)) {
+            return false;
+        }
+        self.state.held.store(false, Ordering::Release);
+        true
+    }
+
     /// Return the complete, bounded 16 kHz mono Piper recording once it is available.
     /// Long, truncated, cancelled or failed utterances provide no alignment input.
     pub fn take_alignment_pcm(&mut self) -> Option<Vec<i16>> {
@@ -325,6 +354,10 @@ where
     device.build_output_stream(
         config,
         move |data: &mut [T], info| {
+            if state.held.load(Ordering::Acquire) {
+                data.fill(T::from_sample(0.0));
+                return;
+            }
             let callback_us = started.elapsed().as_micros() as u64;
             let timestamp = info.timestamp();
             let delay_us = timestamp

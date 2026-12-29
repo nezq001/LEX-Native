@@ -448,6 +448,8 @@ fn windows_chat_live_controls() {
         profile.path(),
     );
     assert_ne!(window.0, 0);
+    chat.begin("Предыдущий вопрос".into(), true);
+    assert!(chat.finish("Старый ответ"));
     chat.begin("Проверка".into(), true);
     chat.stream(&"Первая строка.\nВторая строка.\n".repeat(40));
     pump_for(Duration::from_millis(350));
@@ -483,11 +485,9 @@ fn windows_chat_live_controls() {
         for direction in [SB_PAGEUP, SB_LINEUP, SB_PAGEDOWN, SB_PAGEUP] {
             SendMessageW(editor, WM_VSCROLL, WPARAM(direction.0 as usize), LPARAM(0));
             let mut invalid = RECT::default();
-            let mut client = RECT::default();
-            GetClientRect(editor, &mut client).unwrap();
-            assert!(GetUpdateRect(editor, Some(&mut invalid), false).as_bool());
-            assert_eq!(invalid, client);
+            assert!(!GetUpdateRect(editor, Some(&mut invalid), false).as_bool());
             pump_for(Duration::from_millis(40));
+            assert!(!IsWindowVisible(GetDlgItem(window, COPY_REPLY as i32)).as_bool());
         }
         SendMessageW(stop, BM_CLICK, WPARAM(0), LPARAM(0));
         assert!(matches!(rx.try_recv(), Ok(Command::CancelWorkspace)));

@@ -126,6 +126,8 @@ slint::slint! {
         in property <bool> answer-visible;
         in property <length> answer-width: 64px;
         in property <length> answer-height: 40px;
+        in property <length> answer-scroll;
+        out property <length> answer-content-height: answer-label.preferred-height + 14px;
         in property <float> answer-opacity;
         in property <float> playback;
         in property <bool> speaking;
@@ -289,7 +291,8 @@ slint::slint! {
                 Text { horizontal-stretch: 0; text: root.correction-suffix; font-size: root.type-body; font-weight: root.type-regular; color: #f2f2f2; }
             }
         }
-        if root.cards-fit && root.answer-visible: Rectangle {
+        Rectangle {
+            visible: root.cards-fit && root.answer-visible;
             x: root.cx - root.answer-width / 2; y: root.transcript-y;
             opacity: root.display-opacity;
             width: root.answer-width; height: root.answer-height;
@@ -297,11 +300,19 @@ slint::slint! {
             background: #1b1b1b;
             border-color: #404040;
             border-width: 1px;
-            Text {
-                x: 13px; y: 6px + (1 - root.answer-opacity) * 8px;
-                width: 330px; height: max(0px, parent.height - 10px);
-                text: root.answer-text; opacity: root.answer-opacity;
-                font-size: root.type-body; font-weight: root.type-regular; wrap: word-wrap; overflow: elide; color: #f2f2f2;
+            Rectangle {
+                x: 13px; y: 7px; width: 330px; height: max(0px, parent.height - 14px); clip: true;
+                answer-label := Text {
+                    y: -root.answer-scroll; width: parent.width;
+                    text: root.answer-text; opacity: root.answer-opacity;
+                    font-size: root.type-body; font-weight: root.type-regular; wrap: word-wrap; color: #f2f2f2;
+                }
+            }
+            if root.answer-content-height > parent.height + 1px: Rectangle {
+                x: parent.width - 7px;
+                width: 3px; height: max(12px, (parent.height - 18px) * parent.height / root.answer-content-height);
+                y: 9px + (parent.height - 18px - self.height) * root.answer-scroll / max(1px, root.answer-content-height - parent.height);
+                background: #999999; border-radius: 1.5px;
             }
         }
         in property <float> control-opacity: 0;

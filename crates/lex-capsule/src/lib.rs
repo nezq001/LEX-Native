@@ -211,8 +211,8 @@ impl VoiceCapsule {
     /// Preview the actual streamed answer. The full reply stays in the workspace.
     pub fn answer(&self, text: &str) {
         if let Some(updates) = &self.updates {
-            let short = text.trim_start().chars().take(240).collect();
-            let _ = updates.send(Update::Answer(short));
+            let answer = text.trim_start().chars().take(12_000).collect();
+            let _ = updates.send(Update::Answer(answer));
         }
     }
 
