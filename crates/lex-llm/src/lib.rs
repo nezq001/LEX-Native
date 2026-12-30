@@ -36,6 +36,7 @@ use windows::Win32::{
 pub type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 const MAX_EVENT: usize = 64 * 1024;
 const MAX_PROMPT: usize = 1200;
+pub const MAX_REPLY_TOKENS: u32 = 384;
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -409,12 +410,15 @@ impl Engine {
         max_tokens: u32,
     ) -> Result<Generation> {
         let prompt = prompt.trim();
-        if prompt.is_empty() || prompt.len() > MAX_PROMPT || !(1..=384).contains(&max_tokens) {
+        if prompt.is_empty()
+            || prompt.len() > MAX_PROMPT
+            || !(1..=MAX_REPLY_TOKENS).contains(&max_tokens)
+        {
             return Err(io::Error::other("invalid prompt or generation budget").into());
         }
         let mut messages = vec![Message {
             role: "system",
-            content: "Ты Лекс. Отвечай по-русски, естественно и по существу. Строго соблюдай запрошенный формат и точное число предложений или пунктов. Если просят три предложения, дай ровно три коротких предложения без вводной фразы. Если просят только слово, число или название, выведи лишь само значение без пояснений и вводных слов. Без указания длины отвечай кратко. По просьбе придумать что-либо создай вымышленный пример. Не выдавай выдумку за факт. Не утверждай, что выполнил действие или проверил интернет. Если не знаешь фактического ответа, скажи «Не знаю» один раз, без повторов и догадок. При уточнении продолжай тему предыдущего обмена. Учитывай очевидные ошибки распознавания речи.".into(),
+            content: "Ты Лекс. Отвечай по-русски кратко и естественно. Учитывай тему беседы и ошибки распознавания речи. Строго соблюдай формат и точное число предложений или пунктов без вступлений. Если просят одно слово, число или название, дай только его. Выдумывай по просьбе, не выдавай вымысел за факт. Не заявляй о выполнении действий или проверке интернета. Если не знаешь, скажи «Не знаю» один раз.".into(),
         }];
         append_history(&mut messages, history);
         messages.push(Message {
@@ -480,7 +484,7 @@ impl Engine {
             let result =
                 time::timeout(Duration::from_secs(120), endpoint.stream(body, &sender)).await;
             let event = match result {
-                Ok(Ok(())) => Event::Done,
+                Ok(Ok(limited)) => Event::Done { limited },
                 Ok(Err(error)) => Event::Failed(error.to_string()),
                 Err(_) => Event::Failed("llama.cpp generation timed out".into()),
             };
@@ -517,7 +521,7 @@ impl Drop for Engine {
 
 pub enum Event {
     Text(String),
-    Done,
+    Done { limited: bool },
     Failed(String),
 }
 
@@ -616,7 +620,7 @@ impl Endpoint {
             .any(|slot| slot["is_processing"].as_bool() == Some(true)))
     }
 
-    async fn stream(&self, payload: Vec<u8>, events: &mpsc::Sender<Event>) -> Result<()> {
+    async fn stream(&self, payload: Vec<u8>, events: &mpsc::Sender<Event>) -> Result<bool> {
         let (response, _connection) = self
             .request(Method::POST, "/v1/chat/completions", payload)
             .await?;
@@ -627,6 +631,7 @@ impl Endpoint {
         }
         let mut body = response.into_body();
         let mut line = Vec::new();
+        let mut limited = false;
         while let Some(frame) = body.frame().await {
             if let Ok(bytes) = frame?.into_data() {
                 for part in bytes.split_inclusive(|&byte| byte == b'\n') {
@@ -637,11 +642,11 @@ impl Endpoint {
                     if part.last() != Some(&b'\n') {
                         continue;
                     }
-                    match parse(&line)? {
-                        Sse::Done => return Ok(()),
+                    match parse(&line, &mut limited)? {
+                        Sse::Done => return Ok(limited),
                         Sse::Text(text) => {
                             if events.send(Event::Text(text)).await.is_err() {
-                                return Ok(());
+                                return Ok(limited);
                             }
                         }
                         Sse::Ignore => {}
@@ -660,7 +665,7 @@ enum Sse {
     Done,
 }
 
-fn parse(line: &[u8]) -> Result<Sse> {
+fn parse(line: &[u8], limited: &mut bool) -> Result<Sse> {
     let line = std::str::from_utf8(line)?.trim_end_matches(['\r', '\n']);
     let Some(data) = line.strip_prefix("data:") else {
         return Ok(Sse::Ignore);
@@ -673,7 +678,10 @@ fn parse(line: &[u8]) -> Result<Sse> {
     if value.get("error").is_some() {
         return Err(io::Error::other("llama.cpp generation error").into());
     }
-    Ok(match value["choices"][0]["delta"]["content"].as_str() {
+    // The final delta may contain text and the finish reason in the same event.
+    let choice = &value["choices"][0];
+    *limited |= choice["finish_reason"] == "length";
+    Ok(match choice["delta"]["content"].as_str() {
         Some(text) if !text.is_empty() => Sse::Text(text.to_owned()),
         _ => Sse::Ignore,
     })
@@ -866,15 +874,49 @@ mod tests {
     }
 
     #[test]
-    fn extracts_visible_text_and_ignores_reasoning() {
+    fn sse_length_preserves_the_last_delta_and_survives_usage_events() {
+        let mut limited = false;
+        let data = br#"data: {"choices":[{"delta":{"content":"last"},"finish_reason":"length"}]}"#;
+        assert!(matches!(parse(data, &mut limited).unwrap(), Sse::Text(s) if s == "last"));
         assert!(matches!(
-            parse(br#"data: {"choices":[{"delta":{"reasoning_content":"hidden"}}]}"#).unwrap(),
+            parse(br#"data: {"choices":[]}"#, &mut limited).unwrap(),
+            Sse::Ignore
+        ));
+        assert!(matches!(
+            parse(b"data: [DONE]", &mut limited).unwrap(),
+            Sse::Done
+        ));
+        assert!(limited);
+        for reason in ["stop", "length"] {
+            let data = format!(r#"data: {{"choices":[{{"finish_reason":"{reason}"}}]}}"#);
+            let mut flag = false;
+            assert!(matches!(
+                parse(data.as_bytes(), &mut flag).unwrap(),
+                Sse::Ignore
+            ));
+            assert_eq!(flag, reason == "length");
+        }
+    }
+
+    #[test]
+    fn extracts_visible_text_and_ignores_reasoning() {
+        let mut limited = false;
+        assert!(matches!(
+            parse(
+                br#"data: {"choices":[{"delta":{"reasoning_content":"hidden"}}]}"#,
+                &mut limited
+            )
+            .unwrap(),
             Sse::Ignore
         ));
         assert!(
-            matches!(parse(r#"data: {"choices":[{"delta":{"content":"Привет"}}]}"#.as_bytes()).unwrap(), Sse::Text(text) if text == "Привет")
+            matches!(parse(r#"data: {"choices":[{"delta":{"content":"Привет"}}]}"#.as_bytes(), &mut limited).unwrap(), Sse::Text(text) if text == "Привет")
         );
-        assert!(matches!(parse(b"data: [DONE]\r\n").unwrap(), Sse::Done));
-        assert!(parse(br#"data: {"error":{}}"#).is_err());
+        assert!(matches!(
+            parse(b"data: [DONE]\r\n", &mut limited).unwrap(),
+            Sse::Done
+        ));
+        assert!(parse(br#"data: {"error":{}}"#, &mut limited).is_err());
+        assert!(!limited);
     }
 }

@@ -540,10 +540,18 @@ impl Workspace {
         }
         true
     }
+    // Show the fragment after a restart, outside the model's completed turns.
+    pub(crate) fn finish_partial(&mut self, answer: &str) -> bool {
+        let Some(request) = self.history.pending_request() else {
+            return false;
+        };
+        self.history.begin(request.to_owned(), false);
+        self.finish(answer)
+    }
     pub(crate) fn cancel(&mut self) {
         let queued = !self.queued.is_empty();
         self.queued.clear();
-        if let Some(request) = self.history.pending_request() {
+        if self.history.pending_request().is_some() {
             let draft = self
                 .view
                 .0
@@ -552,8 +560,6 @@ impl Workspace {
                 .map(|view| view.draft.clone())
                 .unwrap_or_default();
             if !draft.trim().is_empty() {
-                // Keep the visible fragment in history, outside the model's completed turns.
-                self.history.begin(request.to_owned(), false);
                 let suffix = "…\nЗапрос был остановлен";
                 let prefix: String = draft
                     .trim_end()
@@ -561,7 +567,7 @@ impl Workspace {
                     .chars()
                     .take(12_000 - suffix.chars().count())
                     .collect();
-                self.finish(&format!("{prefix}{suffix}"));
+                self.finish_partial(&format!("{prefix}{suffix}"));
                 return;
             }
         }
@@ -602,10 +608,9 @@ impl Workspace {
             let mut offset = 0;
             let mut append =
                 |label: &str, body: String, lex: bool, spans: Vec<messages::Span>| {
-                    if !transcript.is_empty() {
-                        transcript.push_str("\r\n\r\n");
-                        offset += 2;
-                    }
+                    // Scroll the space above the first message underneath the pinned date.
+                    transcript.push_str("\r\n\r\n");
+                    offset += 2;
                     let label_len = caption_units(label);
                     speaker_marks.push((offset, offset + label_len, lex));
                     let body_start = offset + label_len + 1;
@@ -723,6 +728,26 @@ mod history_presenter_tests {
         let snapshot = view.0.lock().unwrap();
         assert!(snapshot.transcript.contains(partial));
         assert!(snapshot.transcript.contains("Сейчас 12:00."));
+    }
+
+    #[test]
+    fn limited_answer_keeps_the_queue_but_stays_out_of_context() {
+        let profile = crate::test_profile::TestProfile::new();
+        let path = profile.path().join("conversations.json");
+        let view = View::default();
+        let mut chat = Workspace::open(path.clone(), view.clone());
+        chat.begin("Длинный вопрос".into(), true);
+        chat.enqueue("Дальше".into());
+        assert!(chat.finish_partial("Фрагмент…\nДостигнут предел длины ответа."));
+        assert_eq!(chat.next_question().as_deref(), Some("Дальше"));
+        assert!(!chat.finish_partial("Лишний ответ"));
+        let restored = Workspace::open(path, view.clone());
+        assert!(restored.context().is_empty());
+        let snapshot = view.0.lock().unwrap();
+        assert!(snapshot
+            .transcript
+            .contains("Фрагмент…\r\nДостигнут предел длины ответа."));
+        assert!(!snapshot.transcript.contains("Запрос был остановлен"));
     }
 
     #[test]
@@ -865,6 +890,7 @@ struct Panel {
     transcript: String,
     transcript_styles: Vec<messages::Span>,
     displayed_chat: Option<usize>,
+    transcript_footer: bool,
     composer_extra: i32,
     copy_feedback: messages::CopyFeedback,
     rich_transcript: bool,
@@ -1810,6 +1836,7 @@ pub(crate) fn show(
             transcript: String::new(),
             transcript_styles: Vec::new(),
             displayed_chat: None,
+            transcript_footer: false,
             composer_extra: 0,
             copy_feedback: messages::CopyFeedback::new(),
             rich_transcript,
@@ -2691,31 +2718,39 @@ impl Panel {
                 place(self.child, left, 88 + offset, width, bottom - 108 - offset);
             }
             let conversation = self.page == Page::Conversation;
-            let chat_sidebar = conversation || self.page == Page::History;
-            let chat_left = if chat_sidebar {
+            let history = self.page == Page::History;
+            let chat_left = if conversation {
+                left + (right * 21 / 100).clamp(165, 275) + 14
+            } else if history {
                 left + (right * 23 / 100).clamp(165, 300) + 14
             } else {
                 left
             };
             let chat_right = right_edge;
             let chat_width = chat_right - chat_left;
-            let composer_bottom = bottom - if conversation { 39 } else { 12 };
+            let composer_bottom = bottom - if conversation { 16 } else { 12 };
             let extra = self.composer_extra;
             let composer_height = 87 + extra;
             let composer = composer_bottom - composer_height;
-            let session_bottom = composer - 14;
-            let history = self.page == Page::History;
+            let session_bottom = composer - if conversation { 0 } else { 14 };
             let pick_top = if history {
                 141
             } else if conversation {
-                125
+                105
             } else {
                 97
             };
             let log_top = pick_top;
             let list_top = pick_top + if conversation { 100 } else { 55 };
-            let editor_top = log_top + if conversation { 46 } else { 10 };
-            let editor_bottom = session_bottom - 7;
+            let editor_top = log_top
+                + if conversation && self.rich_transcript {
+                    2
+                } else if conversation {
+                    36
+                } else {
+                    10
+                };
+            let editor_bottom = session_bottom - if conversation { 0 } else { 7 };
             let composer_inset = 12;
             let composer_left = chat_left + composer_inset;
             let composer_right = chat_right - composer_inset;
@@ -3276,12 +3311,13 @@ impl Panel {
                     false,
                 );
                 paint_workspace_wave(dc, self.bounds[0], scale);
-                if self.page == Page::Conversation {
+                if self.page == Page::Conversation && !self.rich_transcript {
                     messages::draw_conversation_labels(
                         window,
                         dc,
                         self.bounds[0],
                         self.conversation_day,
+                        None,
                     );
                 }
                 crate::ui_theme::card_surface(
@@ -3637,6 +3673,7 @@ impl Panel {
                 .and_then(|index| view.dates.get(index).copied().flatten());
             if self.conversation_day != conversation_day {
                 self.conversation_day = conversation_day;
+                let _ = InvalidateRect(self.controls[2], None, false);
                 let _ = InvalidateRect(GetParent(self.controls[0]), None, false);
             }
             if self.titles != view.titles || self.visible_chats != rows {
@@ -3662,12 +3699,18 @@ impl Panel {
                 LPARAM(0),
             );
             let draft = view.displayed_draft();
-            let transcript = if draft.is_empty() {
+            // Let the space for Copy scroll with the last reply. The next turn
+            // reuses these two paragraph breaks, outside the message itself.
+            let footer = self.rich_transcript && has_reply && !view.busy && draft.is_empty();
+            let transcript = if footer {
+                std::borrow::Cow::Owned(format!("{}\r\n\r\n", view.transcript))
+            } else if draft.is_empty() {
                 std::borrow::Cow::Borrowed(view.transcript.as_str())
             } else {
                 std::borrow::Cow::Owned(format!("{}\r\n\r\nLEX\r\n{}", view.transcript, draft))
             };
             if self.transcript != transcript.as_ref()
+                || self.transcript_footer != footer
                 || self.transcript_styles != view.transcript_styles
             {
                 let editor = self.controls[2];
@@ -3775,7 +3818,9 @@ impl Panel {
                         editor,
                         &view.speaker_marks,
                         (!draft.is_empty()).then(|| caption_units(&view.transcript) + 2),
-                        end,
+                        if footer { end - 2 } else { end },
+                        (visible && !view.draft.is_empty() && !popup_motion::reduced_motion())
+                            .then_some((draft, text_start)),
                     );
                     let window = GetParent(editor);
                     let _ = PostMessageW(window, POSITION_REPLY_ACTIONS, WPARAM(0), LPARAM(0));
@@ -3785,6 +3830,7 @@ impl Panel {
                     let _ = InvalidateRect(editor, None, false);
                 }
                 self.transcript = transcript.into_owned();
+                self.transcript_footer = footer;
             }
             let spoken;
             let queued;
@@ -5715,19 +5761,21 @@ fn paint_card_under_control(parent: HWND, child: HWND, dc: HDC, bounds: RECT, ra
     });
 }
 
-fn paint_transcript_backdrop(editor: HWND, dc: HDC) {
+fn paint_transcript_backdrop(editor: HWND, dc: HDC) -> Option<u64> {
     unsafe {
         let parent = GetParent(editor);
-        let Some(panel) = (GetWindowLongPtrW(parent, GWLP_USERDATA) as *const Panel).as_ref()
-        else {
-            return;
-        };
+        let panel = (GetWindowLongPtrW(parent, GWLP_USERDATA) as *const Panel).as_ref()?;
         let dpi = crate::ui_theme::window_dpi(parent).max(96) as i32;
         paint_card_under_control(parent, editor, dc, panel.chat_surface(11 * dpi / 96), false);
         if matches!(panel.page, Page::Home | Page::Conversation) {
             crate::input_settings::paint_label_background(parent, editor, dc, || {
                 paint_workspace_wave(dc, panel.bounds[0], dpi as f32 / 96.);
             });
+        }
+        if panel.page == Page::Conversation {
+            panel.conversation_day
+        } else {
+            None
         }
     }
 }

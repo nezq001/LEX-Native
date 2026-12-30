@@ -314,7 +314,7 @@ async fn answer(service: &Service) {
                     first_ms.get_or_insert_with(|| start.elapsed().as_millis());
                     text.push_str(&part);
                 }
-                Token::Done => break,
+                Token::Done { .. } => break,
                 Token::Failed(error) => panic!("Real generation failed: {error}"),
             }
         }

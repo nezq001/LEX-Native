@@ -88,6 +88,7 @@ struct Row {
 #[derive(Default)]
 struct Transcript {
     rows: Vec<Row>,
+    entering: Vec<IncomingWord>,
     layout_width: i32,
     buffers: Option<TranscriptBuffers>,
 }
@@ -103,6 +104,7 @@ struct Canvas {
     dc: HDC,
     bitmap: HBITMAP,
     original: HGDIOBJ,
+    bits: *mut u32,
 }
 
 impl Canvas {
@@ -112,16 +114,30 @@ impl Canvas {
             if dc.is_invalid() {
                 return None;
             }
-            let bitmap = CreateCompatibleBitmap(target, size.cx, size.cy);
-            if bitmap.is_invalid() {
+            let info = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: size.cx,
+                    biHeight: -size.cy,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits = std::ptr::null_mut();
+            let Ok(bitmap) = CreateDIBSection(target, &info, DIB_RGB_COLORS, &mut bits, None, 0)
+            else {
                 let _ = DeleteDC(dc);
                 return None;
-            }
+            };
             let original = SelectObject(dc, bitmap);
             Some(Self {
                 dc,
                 bitmap,
                 original,
+                bits: bits.cast(),
             })
         }
     }
@@ -149,7 +165,99 @@ pub(super) fn install(editor: HWND) {
     }
 }
 
-pub(super) fn update(editor: HWND, speakers: &[(i32, i32, bool)], draft: Option<i32>, end: i32) {
+struct IncomingWord {
+    range: Range<i32>,
+    start: Instant,
+}
+
+fn queue_words(
+    words: &mut Vec<IncomingWord>,
+    draft: &str,
+    previous: i32,
+    mut end: i32,
+    now: Instant,
+) {
+    if previous == 0 {
+        words.clear();
+    }
+    let first_new = words.len();
+    let mut rest = draft;
+    // An engine can deliver several words at once. Never queue a whole paragraph.
+    while end > previous && !rest.is_empty() && words.len() - first_new < 4 {
+        let trimmed = rest.trim_end();
+        end -= super::caption_units(&rest[trimmed.len()..]);
+        if end <= previous || trimmed.is_empty() {
+            break;
+        }
+        let word = trimmed.split_whitespace().next_back().unwrap_or_default();
+        if word.is_empty() {
+            break;
+        }
+        let at = end - super::caption_units(word);
+        if at < previous {
+            if let Some(last) = words.iter_mut().find(|w| w.range.start == at) {
+                last.range.end = end;
+            }
+            break;
+        }
+        words.push(IncomingWord {
+            range: at..end,
+            start: now,
+        });
+        rest = &trimmed[..trimmed.len() - word.len()];
+        end = at;
+    }
+    words[first_new..].reverse();
+    if words.len() > first_new {
+        // A new burst can arrive before the previous stagger has finished.
+        for word in &mut words[..first_new] {
+            word.start = word.start.min(now);
+        }
+        for (i, word) in words[first_new..].iter_mut().enumerate() {
+            word.start += Duration::from_millis(70 * i as u64);
+        }
+    }
+}
+
+#[test]
+fn streamed_fragments_keep_the_word_clock_and_use_rich_edit_offsets() {
+    let now = Instant::now();
+    let mut words = Vec::new();
+    queue_words(&mut words, "Кэ", 0, 6, now);
+    queue_words(
+        &mut words,
+        "Кэш и\r\n🪐",
+        6,
+        12,
+        now + Duration::from_millis(30),
+    );
+    assert_eq!(words[0].range, 4..7);
+    assert_eq!(words[0].start, now);
+    assert_eq!(words[1].range, 8..9);
+    assert_eq!(words[2].range, 10..12);
+    assert_eq!(words[2].start - words[1].start, Duration::from_millis(70));
+    queue_words(&mut words, "Новый", 0, 9, now);
+    assert_eq!(words.len(), 1);
+    queue_words(&mut words, "a b c d", 0, 7, now);
+    queue_words(
+        &mut words,
+        "a b c d e f",
+        7,
+        11,
+        now + Duration::from_millis(120),
+    );
+    assert_eq!(words.len(), 6);
+    assert!(words.windows(2).all(|w| w[0].start <= w[1].start));
+    assert_eq!(words[4].start - now, Duration::from_millis(120));
+}
+
+pub(super) fn update(
+    editor: HWND,
+    speakers: &[(i32, i32, bool)],
+    draft: Option<i32>,
+    end: i32,
+    stream: Option<(&str, i32)>,
+) {
     let mut rows: Vec<_> = speakers
         .iter()
         .map(|&(start, header_end, assistant)| Row {
@@ -177,6 +285,21 @@ pub(super) fn update(editor: HWND, speakers: &[(i32, i32, bool)], draft: Option<
         let reference = GetPropW(editor, MESSAGE_ROWS);
         if reference.0 != 0 {
             let transcript = &mut *(reference.0 as *mut Transcript);
+            if let Some((text, previous)) = stream {
+                queue_words(
+                    &mut transcript.entering,
+                    text,
+                    previous,
+                    end,
+                    Instant::now(),
+                );
+                if !transcript.entering.is_empty() && SetTimer(editor, SUBCLASS_ID, 16, None) == 0 {
+                    transcript.entering.clear();
+                }
+            } else {
+                transcript.entering.clear();
+                let _ = KillTimer(editor, SUBCLASS_ID);
+            }
             if transcript.rows != rows {
                 transcript.rows = rows;
                 let _ = InvalidateRect(editor, None, false);
@@ -196,7 +319,20 @@ unsafe extern "system" fn editor_proc(
     let transcript = reference as *mut Transcript;
     unsafe {
         match message {
+            WM_TIMER if w.0 == SUBCLASS_ID => {
+                let now = Instant::now();
+                let words = &mut (*transcript).entering;
+                words.retain(|word| {
+                    now.saturating_duration_since(word.start) < lex_capsule::motion::WORD_ENTRANCE
+                });
+                if words.is_empty() {
+                    let _ = KillTimer(window, SUBCLASS_ID);
+                }
+                let _ = InvalidateRect(window, None, false);
+                return LRESULT(0);
+            }
             WM_NCDESTROY => {
+                let _ = KillTimer(window, SUBCLASS_ID);
                 let _ = RemovePropW(window, MESSAGE_ROWS);
                 let _ = RemoveWindowSubclass(window, Some(editor_proc), SUBCLASS_ID);
                 drop(Box::from_raw(transcript));
@@ -240,8 +376,8 @@ unsafe extern "system" fn editor_proc(
                         LPARAM((&mut format as *mut RECT) as isize),
                     );
                     let dpi = crate::ui_theme::window_dpi(window).max(96) as i32;
-                    format.top = (12 * dpi + 48) / 96;
-                    format.bottom = (client.bottom - (40 * dpi + 48) / 96).max(format.top + 1);
+                    format.top = (5 * dpi + 48) / 96;
+                    format.bottom = (client.bottom - (5 * dpi + 48) / 96).max(format.top + 1);
                     SendMessageW(
                         window,
                         EM_SETRECTNP,
@@ -322,7 +458,8 @@ fn message_at(editor: HWND, rows: &[Row], packed: LPARAM) -> Option<(POINT, Stri
                 WPARAM((&mut position as *mut u32) as usize),
                 LPARAM(0),
             );
-            position as i32
+            // Ctrl+End can land in the space reserved for Copy.
+            (position as i32).min(rows.last()?.end)
         } else {
             let _ = ScreenToClient(editor, &mut point);
             SendMessageW(
@@ -370,6 +507,12 @@ fn message_at(editor: HWND, rows: &[Row], packed: LPARAM) -> Option<(POINT, Stri
     }
 }
 
+#[cfg(test)]
+pub(super) fn keyboard_message(editor: HWND) -> Option<String> {
+    let state = unsafe { (GetPropW(editor, MESSAGE_ROWS).0 as *const Transcript).as_ref()? };
+    message_at(editor, &state.rows, LPARAM(-1)).map(|(_, value)| value)
+}
+
 pub(super) fn copy_notice(window: HWND, value: &str) {
     let outcome = if crate::clipboard::put(value, window).is_ok() {
         "Скопировано"
@@ -387,6 +530,9 @@ pub(super) fn copy_notice(window: HWND, value: &str) {
     }
 }
 
+const EDGE_FADE: i32 = 14;
+const DATE_BACKDROP: i32 = 46;
+
 fn edge_alpha(distance: i32, depth: i32) -> u8 {
     let t = distance as f32 / (depth - 1).max(1) as f32;
     (255. * (1. - t * t * (3. - 2. * t))).round() as u8
@@ -394,10 +540,75 @@ fn edge_alpha(distance: i32, depth: i32) -> u8 {
 
 #[test]
 fn edge_fades_only_into_the_backdrop() {
-    for depth in [20, 25, 30, 40] {
+    for depth in [14, 18, 21, 25, 28] {
         let ramp: Vec<_> = (0..depth).map(|i| edge_alpha(i, depth)).collect();
         assert_eq!((ramp[0], ramp.last()), (255, Some(&0)));
         assert!(ramp.windows(2).all(|w| w[0] >= w[1]));
+    }
+}
+
+impl TranscriptBuffers {
+    fn animate(&mut self, editor: HWND, words: &[IncomingWord], dpi: i32) {
+        let now = Instant::now();
+        let scale = dpi as f32 / 96.;
+        let line = (19. * scale).round() as i32;
+        let width = self.size.cx;
+        let height = self.size.cy;
+        if self.text.bits.is_null() || !unsafe { GdiFlush() }.as_bool() {
+            return;
+        }
+        let (mut anchor, mut caret) = (0u32, 0u32);
+        unsafe {
+            SendMessageW(
+                editor,
+                EM_GETSEL,
+                WPARAM((&mut anchor as *mut u32) as usize),
+                LPARAM((&mut caret as *mut u32) as isize),
+            );
+        }
+        for word in words {
+            if anchor != caret
+                && (anchor.min(caret) as i32) < word.range.end
+                && (anchor.max(caret) as i32) > word.range.start
+            {
+                continue;
+            }
+            let start = character_position(editor, word.range.start);
+            let end = character_position(editor, word.range.end);
+            if start.y != end.y
+                || start.y < 0
+                || start.y >= height
+                || start.x < 0
+                || start.x >= width
+            {
+                continue;
+            }
+            let w = (end.x.min(width) - start.x).max(0) as u32;
+            let h = line.min(height - start.y) as u32;
+            if w == 0 || h == 0 {
+                continue;
+            }
+            // The top-down 32-bit DIB is owned by this buffer. All GDI writes
+            // have completed and no GDI calls run during the exclusive borrow.
+            let bits = unsafe {
+                std::slice::from_raw_parts_mut(self.text.bits, width as usize * height as usize)
+            };
+            let index = |x: u32, y: u32| {
+                (start.y as usize + y as usize) * width as usize + start.x as usize + x as usize
+            };
+            let bg = FIELD.0 as u8;
+            let mut ink = image::GrayImage::from_fn(w, h, |x, y| {
+                image::Luma([(bits[index(x, y)] as u8).saturating_sub(bg)])
+            });
+            lex_capsule::motion::reveal_word(
+                &mut ink,
+                now.saturating_duration_since(word.start),
+                scale,
+            );
+            for (x, y, value) in ink.enumerate_pixels() {
+                bits[index(x, y)] = u32::from(bg.saturating_add(value[0])) * 0x010101;
+            }
+        }
     }
 }
 
@@ -432,13 +643,13 @@ fn compose(window: HWND, target: HDC, transcript: &mut Transcript) {
                         target,
                         SIZE {
                             cx: r.right,
-                            cy: px(40),
+                            cy: px(DATE_BACKDROP) + px(EDGE_FADE),
                         },
                     ),
                 })
             });
         }
-        let Some(buffers) = &transcript.buffers else {
+        let Some(buffers) = &mut transcript.buffers else {
             DefSubclassProc(
                 window,
                 WM_PRINTCLIENT,
@@ -457,10 +668,12 @@ fn compose(window: HWND, target: HDC, transcript: &mut Transcript) {
             WPARAM(source.0 as usize),
             LPARAM(PRF_CLIENT as isize),
         );
+        if !transcript.entering.is_empty() {
+            buffers.animate(window, &transcript.entering, dpi);
+        }
         let _ = FillRect(dc, &r, brush);
-        super::paint_transcript_backdrop(window, dc);
-        // RichEdit omits text outside its formatting rectangle, including the
-        // footer reserved for Copy. Clip the cards to the same viewport.
+        let day = super::paint_transcript_backdrop(window, dc);
+        // Match the cards to the RichEdit viewport, including the rounded edges.
         let mut viewport = RECT::default();
         SendMessageW(
             window,
@@ -471,7 +684,7 @@ fn compose(window: HWND, target: HDC, transcript: &mut Transcript) {
         let saved = SaveDC(dc);
         let top = (viewport.top - px(5)).max(0);
         let bottom = (viewport.bottom + px(5)).min(r.bottom);
-        let depth = (px(40) / 2).min((bottom - top) / 2);
+        let depth = px(EDGE_FADE).min((bottom - top) / 3);
         let mut info = SCROLLINFO {
             cbSize: std::mem::size_of::<SCROLLINFO>() as u32,
             fMask: SIF_ALL,
@@ -492,9 +705,13 @@ fn compose(window: HWND, target: HDC, transcript: &mut Transcript) {
                         && BitBlt(
                             edge.dc,
                             0,
-                            index as i32 * depth,
+                            index as i32 * px(DATE_BACKDROP),
                             r.right,
-                            depth,
+                            if index == 0 {
+                                px(DATE_BACKDROP).min(r.bottom - y)
+                            } else {
+                                depth
+                            },
                             dc,
                             0,
                             y,
@@ -575,7 +792,7 @@ fn compose(window: HWND, target: HDC, transcript: &mut Transcript) {
                         1,
                         edge.dc,
                         0,
-                        index as i32 * depth + line,
+                        index as i32 * px(DATE_BACKDROP) + line,
                         r.right,
                         1,
                         BLENDFUNCTION {
@@ -588,6 +805,12 @@ fn compose(window: HWND, target: HDC, transcript: &mut Transcript) {
                 }
             }
         }
+        let backdrop = buffers
+            .edge
+            .as_ref()
+            .filter(|_| edges[0] == Some(0))
+            .map(|edge| edge.dc);
+        draw_conversation_labels(window, dc, r, day, backdrop);
         let _ = BitBlt(target, 0, 0, r.right, r.bottom, dc, 0, 0, SRCCOPY);
         let _ = DeleteObject(brush);
     }
@@ -1281,7 +1504,13 @@ fn blend_vector(
     }
 }
 
-pub(super) fn draw_conversation_labels(window: HWND, dc: HDC, pane: RECT, day: Option<u64>) {
+pub(super) fn draw_conversation_labels(
+    window: HWND,
+    dc: HDC,
+    pane: RECT,
+    day: Option<u64>,
+    backdrop: Option<HDC>,
+) {
     let Some(day) = day.and_then(|day| conversation_date(day, true)) else {
         return;
     };
@@ -1292,9 +1521,54 @@ pub(super) fn draw_conversation_labels(window: HWND, dc: HDC, pane: RECT, day: O
     let area = RECT {
         left: center - half,
         right: center + half,
-        top: pane.top + px(10),
-        bottom: pane.top + px(37),
+        top: pane.top + px(6),
+        bottom: pane.top + px(33),
     };
+    // Restore the original background in a soft ring around the floating date.
+    if let Some(source) = backdrop {
+        for (pad, alpha) in [(11, 23), (9, 43), (7, 70), (5, 110), (3, 165), (1, 215)] {
+            let d = px(pad);
+            let radius = px(27) + d * 2;
+            unsafe {
+                let region = CreateRoundRectRgn(
+                    area.left - d,
+                    area.top - d,
+                    area.right + d,
+                    area.bottom + d,
+                    radius,
+                    radius,
+                );
+                if region.is_invalid() {
+                    continue;
+                }
+                let saved = SaveDC(dc);
+                if saved != 0 {
+                    let _ = ExtSelectClipRgn(dc, region, RGN_AND);
+                    let h = px(DATE_BACKDROP).min(pane.bottom);
+                    let _ = AlphaBlend(
+                        dc,
+                        0,
+                        0,
+                        pane.right,
+                        h,
+                        source,
+                        0,
+                        0,
+                        pane.right,
+                        h,
+                        BLENDFUNCTION {
+                            BlendOp: AC_SRC_OVER as u8,
+                            BlendFlags: 0,
+                            SourceConstantAlpha: alpha,
+                            AlphaFormat: 0,
+                        },
+                    );
+                    let _ = RestoreDC(dc, saved);
+                }
+                let _ = DeleteObject(region);
+            }
+        }
+    }
     crate::ui_theme::lit_card_surface(dc, area, px(28), true, 5.);
     draw_conversation_label(window, dc, area, &day, true);
 }

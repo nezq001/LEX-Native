@@ -157,11 +157,11 @@ fn windows_workspace_render_dpi_matrix() {
                 "2. Подключим нужные интеграции.\r\n",
                 "3. Проверим ключевые функции."
             );
-            let request_block = format!("Вы\r\n{request}\r\n\r\n");
+            let request_block = format!("\r\n\r\nВы\r\n{request}\r\n\r\n");
             let response_start = caption_units(&request_block);
             snapshot.transcript = format!("{request_block}LEX\r\n{reply}");
             snapshot.speaker_marks =
-                vec![(0, 2, false), (response_start, response_start + 3, true)];
+                vec![(2, 4, false), (response_start, response_start + 3, true)];
             snapshot.last_reply = reply.to_owned();
             snapshot.active = Some(0);
             snapshot.titles = [
@@ -549,15 +549,78 @@ fn windows_chat_live_controls() {
         assert_eq!(GetWindowTextLengthW(edit), 0);
         assert!(!IsWindowEnabled(button).as_bool());
         let editor = GetDlgItem(window, 304);
-        for direction in [SB_PAGEUP, SB_LINEUP, SB_PAGEDOWN, SB_PAGEUP] {
+        let rect = |hwnd| {
+            let mut r = RECT::default();
+            GetWindowRect(hwnd, &mut r).unwrap();
+            r
+        };
+        let input = rect(edit);
+        let dpi = crate::ui_theme::window_dpi(editor) as i32;
+        let px = |dip| (dip * dpi + 48) / 96;
+        let mut viewport = RECT::default();
+        SendMessageW(
+            editor,
+            windows::Win32::UI::Controls::EM_GETRECT,
+            WPARAM(0),
+            LPARAM((&mut viewport as *mut RECT) as isize),
+        );
+        assert!(input.top - rect(editor).top - viewport.bottom <= px(16));
+        let pane = (*(GetWindowLongPtrW(window, GWLP_USERDATA) as *const Panel)).bounds[0];
+        let mut origin = POINT::default();
+        assert!(ClientToScreen(window, &mut origin).as_bool());
+        assert!(rect(editor).top - origin.y - pane.top <= px(5));
+        for direction in [SB_TOP, SB_PAGEDOWN, SB_LINEUP, SB_BOTTOM, SB_PAGEUP] {
             SendMessageW(editor, WM_VSCROLL, WPARAM(direction.0 as usize), LPARAM(0));
             let mut invalid = RECT::default();
             assert!(!GetUpdateRect(editor, Some(&mut invalid), false).as_bool());
             pump_for(Duration::from_millis(40));
             assert!(!IsWindowVisible(GetDlgItem(window, COPY_REPLY as i32)).as_bool());
+            assert_eq!(rect(edit), input);
+            if let Some(path) = std::env::var_os("LEX_WORKSPACE_DPI_FRAMES") {
+                let name = if direction == SB_TOP {
+                    "top"
+                } else if direction == SB_BOTTOM {
+                    "bottom"
+                } else {
+                    "middle"
+                };
+                capture(
+                    window,
+                    &PathBuf::from(path).join(format!("scroll-{name}.png")),
+                );
+            }
         }
         SendMessageW(stop, BM_CLICK, WPARAM(0), LPARAM(0));
         assert!(matches!(rx.try_recv(), Ok(Command::CancelWorkspace)));
+        chat.cancel();
+        pump_for(Duration::from_millis(260));
+        SendMessageW(editor, WM_VSCROLL, WPARAM(SB_BOTTOM.0 as usize), LPARAM(0));
+        pump_for(Duration::from_millis(80));
+        let copy = GetDlgItem(window, COPY_REPLY as i32);
+        assert!(IsWindowVisible(copy).as_bool());
+        assert!(rect(copy).bottom < input.top);
+        if let Some(path) = std::env::var_os("LEX_WORKSPACE_DPI_FRAMES") {
+            capture(window, &PathBuf::from(path).join("scroll-stopped.png"));
+        }
+        // Streaming whitespace and the finished Copy footer can look identical.
+        let reply = "Слово ".repeat(240);
+        let reply = reply.trim_end();
+        chat.begin("Ещё вопрос".into(), true);
+        chat.stream(&format!("{reply}\n\n"));
+        pump_for(Duration::from_millis(260));
+        assert!(chat.finish(reply));
+        pump_for(Duration::from_millis(260));
+        SendMessageW(editor, WM_VSCROLL, WPARAM(SB_BOTTOM.0 as usize), LPARAM(0));
+        pump_for(Duration::from_millis(80));
+        assert!(IsWindowVisible(copy).as_bool());
+        let end = GetWindowTextLengthW(editor);
+        SendMessageW(
+            editor,
+            EM_SETSEL,
+            WPARAM(end as usize),
+            LPARAM(end as isize),
+        );
+        assert_eq!(messages::keyboard_message(editor).as_deref(), Some(reply));
         let settings = crate::input_settings::embed(
             window,
             HWND::default(),

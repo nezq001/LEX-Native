@@ -1,7 +1,4 @@
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    OnceLock,
-};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 static SILENT_REPLAY: AtomicBool = AtomicBool::new(false);
 
@@ -14,6 +11,20 @@ pub(crate) enum Cue {
     Wake,
     Accepted,
     Complete,
+}
+
+pub(crate) fn listening() -> Option<lex_audio::tts::ListeningCue> {
+    if SILENT_REPLAY.load(Ordering::Relaxed) {
+        return None;
+    }
+    let wav = include_bytes!("../assets/sounds/wake.wav");
+    match lex_audio::tts::ListeningCue::start(&wav[44..]) {
+        Ok(cue) => Some(cue),
+        Err(_) => {
+            Cue::Wake.play();
+            None
+        }
+    }
 }
 
 impl Cue {
@@ -29,13 +40,11 @@ impl Cue {
             fn PlaySoundW(sound: *const u16, module: isize, flags: u32) -> i32;
         }
 
-        static WAVES: [OnceLock<Vec<u8>>; 3] = [const { OnceLock::new() }; 3];
-        let (index, wave): (_, &[u8]) = match self {
-            Self::Wake => (0, include_bytes!("../assets/sounds/wake.wav")),
-            Self::Accepted => (1, include_bytes!("../assets/sounds/accepted.wav")),
-            Self::Complete => (2, include_bytes!("../assets/sounds/complete.wav")),
+        let samples: &'static [u8] = match self {
+            Self::Wake => include_bytes!("../assets/sounds/wake.wav"),
+            Self::Accepted => include_bytes!("../assets/sounds/accepted.wav"),
+            Self::Complete => include_bytes!("../assets/sounds/complete.wav"),
         };
-        let samples = WAVES[index].get_or_init(|| cue_gain(wave));
         // SND_MEMORY plays the WAV in place, so the buffer must outlive the sound.
         unsafe {
             PlaySoundW(
@@ -47,42 +56,35 @@ impl Cue {
     }
 }
 
-fn cue_gain(wave: &[u8]) -> Vec<u8> {
-    let mut data = wave.to_vec();
-    let mut offset = 12;
-    while let Some(chunk) = data.get(offset..offset + 8) {
-        let len = u32::from_le_bytes(chunk[4..8].try_into().expect("WAV chunk size")) as usize;
-        if &chunk[..4] == b"data" {
-            if let Some(pcm) = data.get_mut(offset + 8..offset + 8 + len) {
-                for sample in pcm.chunks_exact_mut(2) {
-                    let volume = (i32::from(i16::from_le_bytes([sample[0], sample[1]])) * 3 / 2)
-                        .clamp(i16::MIN as i32, i16::MAX as i32)
-                        as i16;
-                    sample.copy_from_slice(&volume.to_le_bytes());
-                }
-            }
-            break;
-        }
-        offset += 8 + len + (len % 2);
-    }
-    data
-}
-
 #[test]
-fn cue_gain_leaves_headroom_on_all_three_signals() {
-    for wav in [
-        include_bytes!("../assets/sounds/wake.wav").as_slice(),
-        include_bytes!("../assets/sounds/accepted.wav").as_slice(),
-        include_bytes!("../assets/sounds/complete.wav").as_slice(),
+fn embedded_cues_preserve_original_lengths_and_levels() {
+    for (wav, duration_ms) in [
+        (include_bytes!("../assets/sounds/wake.wav").as_slice(), 130),
+        (
+            include_bytes!("../assets/sounds/accepted.wav").as_slice(),
+            65,
+        ),
+        (
+            include_bytes!("../assets/sounds/complete.wav").as_slice(),
+            180,
+        ),
     ] {
-        assert_eq!(&wav[36..40], b"data");
-        let scaled = cue_gain(wav);
-        assert_eq!(scaled[..44], wav[..44]);
-        let peak = scaled[44..]
+        assert_eq!(&wav[..4], b"RIFF");
+        assert_eq!(&wav[8..16], b"WAVEfmt ");
+        assert_eq!(&wav[20..24], &[1, 0, 1, 0]); // PCM, mono
+        assert_eq!(&wav[24..28], &24_000u32.to_le_bytes());
+        assert_eq!(&wav[34..40], b"\x10\0data");
+        assert_eq!(&wav[40..44], &((wav.len() - 44) as u32).to_le_bytes());
+        let pcm = &wav[44..];
+        assert_eq!(pcm.len(), duration_ms * 24 * 2);
+        assert!(pcm.starts_with(&[0, 0]));
+        let end = i16::from_le_bytes(pcm[pcm.len() - 2..].try_into().unwrap());
+        assert!(end.unsigned_abs() <= 10);
+        let peak = pcm
             .chunks_exact(2)
             .map(|v| i16::from_le_bytes([v[0], v[1]]).unsigned_abs())
             .max()
             .unwrap();
-        assert!((10000..32767).contains(&peak));
+        assert_eq!(peak, 9597);
     }
 }

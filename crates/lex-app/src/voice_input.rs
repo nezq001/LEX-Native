@@ -466,7 +466,6 @@ impl Service {
     pub fn take_recording(&mut self) -> Vec<i16> {
         std::mem::take(&mut self.buffers.recorded)
     }
-    #[cfg(test)]
     pub fn has_recording(&self) -> bool {
         !self.buffers.recorded.is_empty()
     }

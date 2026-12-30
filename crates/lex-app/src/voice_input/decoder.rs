@@ -292,7 +292,16 @@ impl Recognizer {
             };
             let mut cursor_whole = None;
             let mut parakeet_followup = None;
-            let command_audio = if followup_only || provisional_wake.is_some() {
+            let question;
+            let command_audio = if followup_only
+                && !continued_session
+                && mode == VoiceMode::Command
+                && allow_local_recovery
+                && explanation_prefix(&expected)
+            {
+                question = question_audio(&pcm);
+                question.as_ref()
+            } else if followup_only || provisional_wake.is_some() {
                 acoustic_edges(&pcm)
             } else {
                 &pcm
@@ -1040,7 +1049,7 @@ fn question_variant(preview: &str, is_custom: impl Fn(&str) -> bool) -> Option<S
         }
         _ => return None,
     };
-    (!is_custom(&query)).then_some(query)
+    (!explanation_prefix(&query) && !is_custom(&query)).then_some(query)
 }
 
 // Whisper may clip the initial consonant of "скажи". Require the complete
@@ -1120,12 +1129,23 @@ fn confirms_topic(joined: &str, query: &str) -> bool {
         .is_some_and(|(name, heard)| isolated_name(name) && heard == query)
 }
 
+fn explanation_prefix(text: &str) -> bool {
+    [
+        "объясни простыми словами ",
+        "как работает ",
+        "как устроен ",
+        "почему ",
+    ]
+    .iter()
+    .any(|prefix| text.starts_with(prefix))
+}
+
 fn agreed_question(text: &str, expected: &str) -> bool {
     if crate::actions::asks_local_time(expected) {
         return crate::actions::asks_local_time(text) && agrees_with_preview(text, expected);
     }
     // "Опиши экран …" and other action prefixes must keep the normal verification path.
-    [
+    let question = [
         "расскажи про ",
         "расскажи о ",
         "расскажи об ",
@@ -1137,7 +1157,8 @@ fn agreed_question(text: &str, expected: &str) -> bool {
         "объясни почему ",
     ]
     .iter()
-    .any(|prefix| expected.starts_with(prefix))
+    .any(|prefix| expected.starts_with(prefix));
+    (question || explanation_prefix(expected))
         && expected.chars().all(|c| matches!(c, 'а'..='я' | ' '))
         && crate::perception::Request::parse(text).is_none()
         && agrees_with_preview(text, expected)
@@ -1317,7 +1338,25 @@ fn followup_spelling_edits(joined: &str, separate: &str) -> Option<usize> {
     Some(a.chars().zip(b.chars()).filter(|(a, b)| a != b).count())
 }
 
+// Keep quiet endings already in the buffer. A little zero padding gives the
+// decoders context for the final syllable without waiting for another frame.
+fn question_audio(pcm: &[i16]) -> std::borrow::Cow<'_, [i16]> {
+    let audio = trim_silence(pcm, 20);
+    let padded = audio.len() + 10 * FRAME;
+    if padded > 4 * 16000 {
+        return acoustic_edges(pcm).into();
+    }
+    let mut samples = Vec::with_capacity(padded);
+    samples.extend_from_slice(audio);
+    samples.resize(padded, 0);
+    samples.into()
+}
+
 fn acoustic_edges(pcm: &[i16]) -> &[i16] {
+    trim_silence(pcm, 5)
+}
+
+fn trim_silence(pcm: &[i16], tail_frames: usize) -> &[i16] {
     let mut voice = pcm
         .chunks_exact(FRAME)
         .enumerate()
@@ -1330,7 +1369,7 @@ fn acoustic_edges(pcm: &[i16]) -> &[i16] {
     };
     let last = voice.next_back().unwrap_or(first);
     let start = first.saturating_sub(5 * FRAME);
-    let end = (last + 6 * FRAME).min(pcm.len());
+    let end = (last + (1 + tail_frames) * FRAME).min(pcm.len());
     &pcm[start..end]
 }
 
@@ -1662,8 +1701,11 @@ pub(crate) fn steam_wake_candidate(text: &str) -> Option<&str> {
         .then(|| text[boundary..].trim_start_matches(|c: char| !c.is_alphanumeric()))
 }
 
-pub(crate) fn normalize_voice_text(text: &str) -> String {
+pub(crate) fn normalize_voice_text(text: &str, mode: VoiceMode) -> String {
     let text = text.trim();
+    if mode != VoiceMode::Command {
+        return text.to_owned();
+    }
     let Some((first, rest)) = text.split_once(char::is_whitespace) else {
         return text.to_owned();
     };
@@ -1821,6 +1863,31 @@ mod short_wake_tests {
             "Расскажи про океан",
         ] {
             assert!(!confirms_topic(transcript, query));
+        }
+    }
+
+    #[test]
+    fn spoken_followup_requires_agreement_on_the_whole_question() {
+        use super::agreed_question;
+        for question in [
+            "Почему снег белый?",
+            "Как работает процессор?",
+            "Как устроен двигатель?",
+            "Объясни простыми словами фотосинтез.",
+        ] {
+            let expected = crate::custom_commands::key(question);
+            assert!(agreed_question(question, &expected), "{question}");
+            assert!(!agreed_question(question, &format!("{expected} сейчас")));
+        }
+        assert!(!agreed_question("Почему снег серый?", "почему снег белый"));
+        assert!(super::question_variant("объяснить простыми словами снег", |_| false).is_none());
+        for other in [
+            "как открыть стим",
+            "не объясни простыми словами",
+            "почему 3",
+            "опиши экран",
+        ] {
+            assert!(!agreed_question(other, other));
         }
     }
 
@@ -2436,6 +2503,22 @@ mod short_wake_tests {
             corroborated_followup("Колька будет всем умножить на 8.", vosk, None),
             ""
         );
+    }
+
+    #[test]
+    fn spoken_question_keeps_quiet_endings_without_changing_the_four_second_gate() {
+        use lex_audio::speech::FRAME;
+        let mut pcm = vec![0; 50 * FRAME];
+        pcm[5 * FRAME..15 * FRAME].fill(2048);
+        pcm[15 * FRAME..].fill(64);
+        let audio = super::question_audio(&pcm);
+        assert_eq!(&audio[..35 * FRAME], &pcm[..35 * FRAME]);
+        assert_eq!(&audio[35 * FRAME..], &[0; 10 * FRAME]);
+        for frames in [195, 196] {
+            let mut pcm = vec![2048; frames * FRAME];
+            pcm.resize(230 * FRAME, 0);
+            assert_eq!(super::question_audio(&pcm).as_ref(), acoustic_edges(&pcm));
+        }
     }
 
     #[test]

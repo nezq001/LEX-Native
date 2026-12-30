@@ -206,13 +206,28 @@ struct Turn {
     outcome: VoiceState,
     started: Instant,
     generation: Option<Generation>,
+    limited: bool,
     output: String,
     first_text_us: Option<u64>,
 }
 
+impl Turn {
+    fn finish_generation(&mut self, limited: bool) {
+        self.generation = None;
+        self.limited = limited;
+        if limited {
+            // Speech may have already consumed even a whitespace-only prefix.
+            if !self.output.trim().is_empty() {
+                self.output.push_str("…\n");
+            }
+            self.output.push_str("Достигнут предел длины ответа.");
+        }
+    }
+}
+
 pub(crate) struct Chat<'a> {
     tts: crate::tts_service::Service<'a>,
-    last_reply: Option<(String, VoiceState)>,
+    last_reply: Option<(String, VoiceState, bool)>,
     context: crate::dialogue_context::Context,
     sequence: u64,
     turn: Option<Turn>,
@@ -403,7 +418,7 @@ impl<'a> Chat<'a> {
         self.context.replace(history);
     }
 
-    pub(crate) fn take_reply(&mut self) -> Option<(String, VoiceState)> {
+    pub(crate) fn take_reply(&mut self) -> Option<(String, VoiceState, bool)> {
         self.last_reply.take()
     }
 
@@ -451,6 +466,7 @@ impl<'a> Chat<'a> {
             outcome,
             started,
             generation: None,
+            limited: false,
             output: text,
             first_text_us: None,
         });
@@ -505,6 +521,7 @@ impl<'a> Chat<'a> {
             outcome: VoiceState::Idle,
             started,
             generation: Some(generation),
+            limited: false,
             output: String::new(),
             first_text_us: None,
         });
@@ -532,10 +549,10 @@ impl<'a> Chat<'a> {
                         &json!({"event":"text_delta","turn":turn.id,"text":delta,"first_text_us":turn.first_text_us}),
                     )?;
                 }
-                Ok(Event::Done) => {
-                    turn.generation = None;
+                Ok(Event::Done { limited }) => {
+                    turn.finish_generation(limited);
                     emit(
-                        &json!({"event":"text_complete","turn":turn.id,"generation_us":us(turn.started)}),
+                        &json!({"event":"text_complete","turn":turn.id,"generation_us":us(turn.started),"limited":limited}),
                     )?;
                 }
                 Ok(Event::Failed(error)) => {
@@ -595,8 +612,8 @@ impl<'a> Chat<'a> {
                 "first_text_us":turn.first_text_us,"first_audio_us":first_audio_us,
                 "total_us":us(turn.started)}),
             )?;
-            self.last_reply = Some((turn.output.clone(), turn.outcome));
-            if let Some(prompt) = turn.prompt {
+            self.last_reply = Some((turn.output.clone(), turn.outcome, turn.limited));
+            if let Some(prompt) = turn.prompt.filter(|_| !turn.limited) {
                 self.context.complete(prompt, turn.output);
             }
         }
@@ -789,6 +806,24 @@ mod tests {
         assert!(!chat.visuals.workspace);
     }
 
+    #[test]
+    fn no_visible_text_at_the_length_limit_is_not_a_model_failure() -> AudioResult<()> {
+        let mut chat = Chat::new(None);
+        let prefix = "            \n";
+        chat.reply_to_question("Вопрос".into(), prefix.into())?;
+        chat.turn.as_mut().unwrap().finish_generation(true);
+        chat.tick()?;
+        let (text, _, limited) = chat.take_reply().unwrap();
+        assert!(limited);
+        assert_eq!(
+            text.strip_prefix(prefix),
+            Some("Достигнут предел длины ответа.")
+        );
+        assert!(!chat.generation_failed());
+        assert!(!chat.has_context());
+        Ok(())
+    }
+
     #[tokio::test]
     async fn local_explanation_keeps_only_the_finished_dialogue() -> AudioResult<()> {
         let mut chat = Chat::new(None);
@@ -956,6 +991,13 @@ mod tests {
                 followup_lower.contains("сен") && followup_lower.contains("париж"),
                 "last answer did not resolve the reference: {followup}"
             );
+            chat.set_context(Vec::new());
+            chat.start(&engine, "Подробно объясни устройство компьютера.", 4)?;
+            chat.finish().await?;
+            let (partial, _, limited) = chat.take_reply().expect("limited answer");
+            assert!(limited);
+            assert!(partial.ends_with("…\nДостигнут предел длины ответа."), "{partial}");
+            assert!(!chat.has_context());
             emit(
                 &json!({"event":"context_verified","restored_pairs":1,"qwen_answer":answer,
                 "cancel_preserved":true,"new_conversation_empty":true,"backend":"cpu"}),

@@ -12,6 +12,45 @@ pub(crate) struct Request {
     pub input_tail_ms: u64,
 }
 
+// Eco's short reply budget can cut a requested list off mid-item.
+fn reply_budget(text: &str, compact: u32) -> u32 {
+    let key = crate::custom_commands::key(text);
+    let mut words = key.split_whitespace();
+    while let Some(word) = words.next() {
+        if matches!(word, "подробно" | "подробнее" | "развернуто" | "пошагово")
+        {
+            return lex_llm::MAX_REPLY_TOKENS;
+        }
+        let list = matches!(word, "перечисли" | "списком");
+        if !list
+            && !matches!(
+                word,
+                "список"
+                    | "назови"
+                    | "опиши"
+                    | "предложи"
+                    | "придумай"
+                    | "приведи"
+                    | "напиши"
+                    | "дай"
+                    | "подбери"
+                    | "составь"
+                    | "топ"
+            )
+        {
+            continue;
+        }
+        let count = words
+            .clone()
+            .find(|w| !matches!(*w, "мне" | "из" | "пожалуйста"))
+            .and_then(crate::system_intents::number);
+        if count.map_or(list, |n| (4..=100).contains(&n)) {
+            return lex_llm::MAX_REPLY_TOKENS;
+        }
+    }
+    compact
+}
+
 pub(crate) enum Start {
     Waiting,
     Started { wait_ms: f64, input_tail_ms: u64 },
@@ -104,7 +143,8 @@ impl Service {
             }
             self.editing = Some(selection);
         } else {
-            chat.start(engine, &request.text, max_tokens.expect("active profile"))?;
+            let budget = reply_budget(&request.text, max_tokens.expect("active profile"));
+            chat.start(engine, &request.text, budget)?;
         }
         self.writing_target = request.writing_target;
         Ok(Start::Started {
@@ -148,6 +188,86 @@ mod tests {
             since: Instant::now(),
             input_tail_ms: 123,
         }
+    }
+
+    #[test]
+    fn longer_requests_get_room_without_changing_short_answers() {
+        for compact in [96, 128, 160] {
+            for text in [
+                "Подробно опиши устройство компьютера",
+                "Опиши десять вымышленных планет",
+                "Перечисли столицы",
+                "Предложи мне 5 идей",
+                "Составь список из 10 вымышленных планет",
+                "Напиши десять примеров",
+                "Назови, пожалуйста, 7 идей",
+                "Топ-10 книг",
+                "А теперь развёрнуто.",
+            ] {
+                assert_eq!(reply_budget(text, compact), 384, "{text}");
+            }
+            for text in [
+                "Объясни кэш в трёх предложениях",
+                "А теперь одним предложением",
+                "Назови два города",
+                "Перечисли два города",
+                "Что такое список?",
+                "Назови 2026 год по восточному календарю",
+                "Что такое Windows 10?",
+                "Сколько будет пять плюс десять?",
+                "Без подробностей. Только название.",
+            ] {
+                assert_eq!(reply_budget(text, compact), compact, "{text}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires local Qwen and CPU llama-server, no audio or windows"]
+    async fn windows_eco_completes_numbered_list() -> AudioResult<()> {
+        use crate::performance::Profile;
+        use std::time::Duration;
+        let assets = std::path::PathBuf::from(std::env::var("LEX_MODEL_TEST_ASSETS")?);
+        let engine = Engine::start_with(
+            &assets.join("runtime/llama/llama-server.exe"),
+            &assets.join("models/llm/Qwen3.5-4B-Q4_K_M.gguf"),
+            lex_llm::Backend::Cpu,
+            Profile::Eco.engine(),
+        )
+        .await
+        .map_err(|e| std::io::Error::other(e.to_string()))?;
+        let mut service = service();
+        let mut chat = Chat::new(None);
+        service.submit(request("Подробно опиши десять вымышленных планет"));
+        assert!(matches!(
+            service.start_ready(
+                Some(&engine),
+                &mut chat,
+                Some(Profile::Eco.max_tokens()),
+                false
+            )?,
+            Start::Started { .. }
+        ));
+        let deadline = Instant::now() + Duration::from_secs(120);
+        while chat.is_active() {
+            chat.tick()?;
+            assert!(Instant::now() < deadline, "list generation timed out");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let text = chat.take_reply().unwrap().0;
+        let items: Vec<u8> = text
+            .lines()
+            .filter_map(|line| {
+                let (number, body) = line.trim_start_matches([' ', '*']).split_once(['.', ')'])?;
+                if body.split_whitespace().count() < 2 {
+                    return None;
+                }
+                number.parse().ok()
+            })
+            .collect();
+        assert_eq!(items, (1..=10).collect::<Vec<_>>(), "{text}");
+        assert!(text.trim_end().ends_with(['.', '!', '?']), "{text}");
+        Ok(())
     }
 
     #[test]

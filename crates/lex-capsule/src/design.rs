@@ -123,6 +123,13 @@ slint::slint! {
         in property <float> correction-old-opacity;
         in property <float> correction-new-opacity;
         in property <string> answer-text;
+        in property <string> entering-word;
+        out property <length> entering-width: word-measure.preferred-width;
+        out property <length> entering-height: word-measure.preferred-height;
+        word-measure := Text {
+            visible: false; text: root.entering-word;
+            font-size: root.type-body; font-weight: root.type-regular;
+        }
         in property <bool> answer-visible;
         in property <length> answer-width: 64px;
         in property <length> answer-height: 40px;

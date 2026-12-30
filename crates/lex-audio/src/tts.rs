@@ -100,49 +100,13 @@ impl Piper {
             return Err(io::Error::other("Piper text must contain 1 to 3000 UTF-8 bytes").into());
         }
         let started = Instant::now();
-        let device = cpal::default_host()
-            .default_output_device()
-            .ok_or_else(|| io::Error::other("no default output device"))?;
-        let format = device.default_output_config()?;
-        let output_rate = format.sample_rate().0;
-        let (writer, reader) = RingBuffer::new((output_rate / 4) as usize);
-        let state = Arc::new(State::default());
-        state.held.store(held, Ordering::Relaxed);
-        let (clock_writer, clock) = if alignment {
-            let (writer, clock) = timeline::channel(output_rate);
-            (Some(writer), Some(clock))
-        } else {
-            (None, None)
-        };
-        let config = format.config();
-        let stream = match format.sample_format() {
-            SampleFormat::F32 => output::<f32>(
-                &device,
-                &config,
-                reader,
-                state.clone(),
-                started,
-                clock_writer,
-            )?,
-            SampleFormat::I16 => output::<i16>(
-                &device,
-                &config,
-                reader,
-                state.clone(),
-                started,
-                clock_writer,
-            )?,
-            SampleFormat::U16 => output::<u16>(
-                &device,
-                &config,
-                reader,
-                state.clone(),
-                started,
-                clock_writer,
-            )?,
-            _ => return Err(io::Error::other("unsupported output sample format").into()),
-        };
-        stream.play()?;
+        let DeviceOutput {
+            stream,
+            state,
+            writer,
+            output_rate,
+            clock,
+        } = open_output(started, alignment, held)?;
         let cwd = self
             .executable
             .parent()
@@ -337,6 +301,116 @@ impl Drop for Playback {
     }
 }
 
+struct DeviceOutput {
+    stream: cpal::Stream,
+    state: Arc<State>,
+    writer: Producer<f32>,
+    output_rate: u32,
+    clock: Option<timeline::Clock>,
+}
+
+fn open_output(started: Instant, alignment: bool, held: bool) -> AudioResult<DeviceOutput> {
+    let device = cpal::default_host()
+        .default_output_device()
+        .ok_or_else(|| io::Error::other("no default output device"))?;
+    let format = device.default_output_config()?;
+    let output_rate = format.sample_rate().0;
+    let (writer, reader) = RingBuffer::new((output_rate / 4) as usize);
+    let state = Arc::new(State::default());
+    state.held.store(held, Ordering::Relaxed);
+    let (clock_writer, clock) = if alignment {
+        let (writer, clock) = timeline::channel(output_rate);
+        (Some(writer), Some(clock))
+    } else {
+        (None, None)
+    };
+    let config = format.config();
+    let stream = match format.sample_format() {
+        SampleFormat::F32 => output::<f32>(
+            &device,
+            &config,
+            reader,
+            state.clone(),
+            started,
+            clock_writer,
+        )?,
+        SampleFormat::I16 => output::<i16>(
+            &device,
+            &config,
+            reader,
+            state.clone(),
+            started,
+            clock_writer,
+        )?,
+        SampleFormat::U16 => output::<u16>(
+            &device,
+            &config,
+            reader,
+            state.clone(),
+            started,
+            clock_writer,
+        )?,
+        _ => return Err(io::Error::other("unsupported output sample format").into()),
+    };
+    stream.play()?;
+    Ok(DeviceOutput {
+        stream,
+        state,
+        writer,
+        output_rate,
+        clock,
+    })
+}
+
+/// A short microphone-ready sound on the same output path as speech.
+pub struct ListeningCue {
+    _stream: cpal::Stream,
+    state: Arc<State>,
+    started: Instant,
+}
+
+fn cue_samples(pcm: &[u8]) -> io::Result<impl Read + '_> {
+    // Allow the output to start before the short tone. The complete cue must fit
+    // in the quarter-second ring while held, without waiting on the microphone loop.
+    const LEAD: &[u8] = &[0; 80 * 24 * 2];
+    if pcm.is_empty() || pcm.len() % 2 != 0 || pcm.len() > 24_000 / 2 - LEAD.len() {
+        return Err(io::Error::other("invalid length for 24 kHz listening cue"));
+    }
+    Ok(LEAD.chain(pcm))
+}
+
+impl ListeningCue {
+    /// Prebuffer signed 16-bit mono PCM at 24 kHz, without starting Piper.
+    pub fn start(pcm: &[u8]) -> AudioResult<Self> {
+        let mut samples = cue_samples(pcm)?;
+        let started = Instant::now();
+        let DeviceOutput {
+            stream,
+            writer,
+            state,
+            output_rate,
+            ..
+        } = open_output(started, false, true)?;
+        forward_pcm(&mut samples, writer, &state, 24_000, output_rate, started)?;
+        state.input_done.store(true, Ordering::Release);
+        state.held.store(false, Ordering::Release);
+        Ok(Self {
+            _stream: stream,
+            state,
+            started,
+        })
+    }
+
+    pub fn finished(&self) -> bool {
+        let elapsed = self.started.elapsed();
+        self.state.failed.load(Ordering::Acquire)
+            || elapsed >= Duration::from_secs(1)
+            || (self.state.drained.load(Ordering::Acquire)
+                && elapsed.as_micros()
+                    >= u128::from(self.state.last_scheduled_us.load(Ordering::Acquire)))
+    }
+}
+
 fn output<T>(
     device: &cpal::Device,
     config: &cpal::StreamConfig,
@@ -492,6 +566,34 @@ fn stalled(elapsed_us: u64, progress_us: u64) -> Option<&'static str> {
 #[cfg(test)]
 mod stall_tests {
     use super::*;
+    #[test]
+    fn listening_cue_fits_held_output_and_preserves_samples() {
+        assert!(cue_samples(&[]).is_err());
+        assert!(cue_samples(&[1]).is_err());
+        assert!(cue_samples(&[0; 170 * 48 + 2]).is_err());
+        let pcm = [0x20, 0x10].repeat(170 * 24);
+        for rate in [44_100, 48_000] {
+            let (writer, mut reader) = RingBuffer::new(rate as usize / 2);
+            let mut samples = cue_samples(&pcm).unwrap();
+            forward_pcm(
+                &mut samples,
+                writer,
+                &State::default(),
+                24_000,
+                rate,
+                Instant::now(),
+            )
+            .unwrap();
+            assert_eq!(reader.slots(), rate as usize / 4);
+            for _ in 0..rate * 80 / 1000 {
+                assert_eq!(reader.pop().unwrap(), 0.);
+            }
+            // The resampler interpolates the very first sample from silence.
+            reader.pop().unwrap();
+            assert_eq!(reader.pop().unwrap(), 0x1020 as f32 / 32768.);
+        }
+    }
+
     #[test]
     fn cancellation_releases_full_pcm_queue_without_an_output_callback() {
         let (producer, _consumer) = RingBuffer::new(1);

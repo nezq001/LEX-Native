@@ -543,9 +543,9 @@ async fn answer(
     while let Some(event) = stream.next().await {
         match event {
             Event::Text(text) => output.push_str(&text),
-            Event::Done if !output.trim().is_empty() => return Ok(output),
+            Event::Done { .. } if !output.trim().is_empty() => return Ok(output),
             Event::Failed(error) => return Err(io::Error::other(error).into()),
-            Event::Done => break,
+            Event::Done { .. } => break,
         }
     }
     Err(io::Error::other("Модель не вернула описания кадра.").into())

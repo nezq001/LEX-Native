@@ -6,6 +6,7 @@ use lex_audio::{
     AudioResult,
 };
 use std::{
+    borrow::Cow,
     io,
     ops::Range,
     time::{Duration, Instant},
@@ -142,7 +143,7 @@ impl<P: Output> Utterance<P> {
                 self.offset += count;
                 if let Some(chunk) = speech_text(&pending[..count]) {
                     self.playback_started = Some(Instant::now());
-                    match speak(chunk, prepared) {
+                    match speak(&chunk, prepared) {
                         Ok(playback) => self.playback = Some(playback),
                         Err(error) => {
                             self.fail(error, echo_until);
@@ -248,8 +249,10 @@ impl<'a> Service<'a> {
                 if let (Some(piper), Some(count)) = (piper, speech_chunk(pending, finished)) {
                     if let Some(chunk) = speech_text(&pending[..count]) {
                         // Speculation is optional. On failure, retry normally at the boundary.
-                        current.prepared =
-                            Some((pending[..count].to_owned(), piper.prepare(chunk, true).ok()));
+                        current.prepared = Some((
+                            pending[..count].to_owned(),
+                            piper.prepare(&chunk, true).ok(),
+                        ));
                     }
                 }
             }
@@ -368,12 +371,40 @@ fn caption_end(text: &str, ms: u32, duration: Option<u32>, aligned: Option<usize
         .unwrap_or(text.len() - at)
 }
 
-// Piper emits silence for a standalone punctuation tail, which playback treats as a failure.
-fn speech_text(text: &str) -> Option<&str> {
+// Piper can read out bold markers or emit only silence for a punctuation tail.
+fn speech_text(text: &str) -> Option<Cow<'_, str>> {
     let text = text.trim();
-    text.chars()
-        .any(|c| !c.is_whitespace() && !".,;:!?…«»”’\"'()]}—-".contains(c))
-        .then_some(text)
+    if !text
+        .chars()
+        .any(|c| !c.is_whitespace() && !".,;:!?…«»”’\"'()]}—-*_`".contains(c))
+    {
+        return None;
+    }
+    let mut spoken = Cow::Borrowed(text);
+    for (at, _) in text.match_indices("**") {
+        let before = &text[..at];
+        let after = &text[at + 2..];
+        if before
+            .trim_end()
+            .ends_with(|c: char| c.is_ascii_alphanumeric() || c == ')')
+            && after
+                .trim_start()
+                .trim_start_matches(['+', '-', '.', '('])
+                .starts_with(|c: char| c.is_ascii_digit())
+        {
+            continue;
+        }
+        if before.is_empty()
+            || after.is_empty()
+            || before.ends_with(char::is_whitespace) != after.starts_with(char::is_whitespace)
+            || before.ends_with(['(', '[', '«'])
+            || after.starts_with([',', '.', '!', '?', ':', ';', ')', ']', '»'])
+        {
+            // Keep byte offsets for word timing, even if the closing marker arrives later.
+            spoken.to_mut().replace_range(at..at + 2, "  ");
+        }
+    }
+    Some(spoken)
 }
 
 fn continues_after_period(before: &str, after: &str, finished: bool) -> bool {
@@ -385,16 +416,16 @@ fn continues_after_period(before: &str, after: &str, finished: bool) -> bool {
         return true;
     }
     let mut words = before.split_whitespace().rev();
-    let word = words.next().unwrap_or_default();
+    let word = words.next().unwrap_or_default().trim_start_matches('*');
     let previous = words.next().unwrap_or_default();
-    let next = after.trim_start_matches([' ', '\t']);
+    let next = after.trim_start_matches([' ', '\t', '\u{a0}', '\u{202f}', '*']);
     let pending = next.is_empty() && !finished;
     match word {
         "г" if previous.ends_with(|c: char| c.is_ascii_digit()) => false,
         "г" | "ул" | "пр" | "пл" => pending || next.starts_with(char::is_alphabetic),
         "т" => pending || next.starts_with(['е', 'д', 'п']),
         "рис" => pending || next.starts_with(|c: char| c.is_ascii_digit()),
-        "е" | "д" | "п" | "т.е" | "т.д" | "т.п" | "см" | "напр" => {
+        "е" | "д" | "п" | "т.е" | "т.д" | "т.п" | "см" | "напр" | "руб" | "коп" | "мин" | "сек" => {
             pending || next.starts_with(|c: char| c.is_lowercase() || c.is_ascii_digit())
         }
         _ => false,
@@ -517,7 +548,7 @@ mod tests {
         );
     }
     #[test]
-    fn speech_keeps_file_names_urls_and_abbreviations_together() {
+    fn spoken_text_keeps_file_names_urls_and_abbreviations_together() {
         for sentence in [
             "Файл называется Cargo.toml.",
             "Читайте на https://example.org/find?q=lex.",
@@ -527,6 +558,11 @@ mod tests {
             "Отправьте письмо в г. Омск.",
             "Список дел и т. д.",
             "Длина равна 20 см.",
+            "Цена составила 15 руб. 30 коп.",
+            "Цена составила 15 руб.\u{a0}30 коп.",
+            "Сумма равна 15 **руб.**\u{202f}30 коп.",
+            "Осталось **2 мин. 10 сек.** до конца.",
+            "Осталось 2 мин. 10 сек. до конца.",
             "Это было в 2024 г.",
         ] {
             let text = format!("{sentence} Затем продолжим.");
@@ -562,12 +598,30 @@ mod tests {
         assert!(long.is_char_boundary(speech_chunk(&long, false).unwrap()));
     }
     #[test]
-    fn streamed_punctuation_finishes_without_an_extra_voice_request() {
+    fn spoken_bold_preserves_caption_offsets_and_arithmetic() {
+        for raw in [
+            "**Ответ готов.",
+            "Это **очень важно** сейчас.",
+            "Это **важно:** сохраните файл.",
+            "Сравните (**пример**), затем **итог**.",
+            "** Затем ещё.",
+        ] {
+            let spoken = speech_text(raw).unwrap();
+            assert_eq!(spoken, raw.replace("**", "  "));
+            assert_eq!(spoken.find("готов"), raw.find("готов"));
+            assert_eq!(spoken.len(), raw.len());
+        }
+        let math = "Пример: 2**3, 2 ** 3, 2**(3 + 4), 2** 3, 2 **3, 2**.5 или x**-2.";
+        assert_eq!(speech_text(math).as_deref(), Some(math));
+    }
+
+    #[test]
+    fn spoken_punctuation_finishes_without_an_extra_voice_request() {
         let now = Instant::now();
-        assert_eq!(speech_text(" 3 "), Some("3"));
-        assert_eq!(speech_text(" + "), Some("+"));
-        assert_eq!(speech_text("!» Дальше."), Some("!» Дальше."));
-        for tail in ["..", "»", "?!", "!»", "…", "  "] {
+        assert_eq!(speech_text(" 3 ").as_deref(), Some("3"));
+        assert_eq!(speech_text(" + ").as_deref(), Some("+"));
+        assert_eq!(speech_text("!» Дальше.").as_deref(), Some("!» Дальше."));
+        for tail in ["..", "»", "?!", "!»", "…", "  ", "**", "__", "```", "**."] {
             let mut speech = Utterance::<Fake>::new(true, now);
             let mut echo = now;
             let first = "Ответ готов.";

@@ -370,7 +370,7 @@ mod tests {
             loop {
                 match generation.try_next() {
                     Ok(lex_llm::Event::Text(text)) => output.push_str(&text),
-                    Ok(lex_llm::Event::Done) => break,
+                    Ok(lex_llm::Event::Done { .. }) => break,
                     Ok(lex_llm::Event::Failed(error)) => return Err(io::Error::other(error).into()),
                     Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => return Err(io::Error::other("Qwen disconnected").into()),
                     Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {

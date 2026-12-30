@@ -224,7 +224,7 @@ impl Session {
                     while let Some(event) = generation.next().await {
                         match event {
                             lex_llm::Event::Text(delta) => text.push_str(&delta),
-                            lex_llm::Event::Done => return text,
+                            lex_llm::Event::Done { .. } => return text,
                             lex_llm::Event::Failed(_) => break,
                         }
                     }

@@ -468,6 +468,7 @@ impl Layout {
         let scale = self.render_dpi as f32 / 96.;
         if let Some(frame) = &frame {
             frame.body.composite(&mut self.pixels, self.width, scale);
+            frame.animate_reply(&mut self.pixels, self.width, scale);
         }
         let labels = frame.as_ref().map(production::Frame::labels);
         let labels = labels.as_ref().map_or(&[][..], |labels| labels.as_slice());

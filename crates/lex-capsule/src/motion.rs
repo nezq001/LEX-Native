@@ -163,6 +163,64 @@ impl Tween {
     }
 }
 
+/// Streaming Reply (DesignBookmark). The same spring moves both native text
+/// surfaces without changing glyph positions, selection or speech timing.
+pub const WORD_ENTRANCE: Duration = Duration::from_millis(260);
+
+pub fn reveal_word(ink: &mut image::GrayImage, elapsed: Duration, scale: f32) {
+    let (w, h) = ink.dimensions();
+    if elapsed >= WORD_ENTRANCE || w == 0 || h == 0 {
+        return;
+    }
+    // Step response for unit mass, stiffness 340 and damping 26.
+    let progress = |t: f32| {
+        let t = t.max(0.);
+        let freq = 171_f32.sqrt();
+        let (sin, cos) = (t * freq).sin_cos();
+        (1. - (-13. * t).exp() * (cos + 13. / freq * sin)).clamp(0., 1.)
+    };
+    let time = elapsed.as_secs_f32();
+    let rise = 1. - progress(time);
+    let radius = 4. * rise * scale;
+    if radius > 0.35 {
+        *ink = image::imageops::blur(ink, radius);
+    }
+    let offset = (6. * rise * scale).round() as u32;
+    // A short sweep through the letters never delays the next word.
+    let sweep = (w as f32 / scale * 0.001).min(0.07);
+    for x in 0..w {
+        let opacity = progress(time - sweep * x as f32 / w as f32);
+        for y in (0..h).rev() {
+            let value = if y >= offset {
+                ink[(x, y - offset)][0]
+            } else {
+                0
+            };
+            ink[(x, y)][0] = (value as f32 * opacity).round() as u8;
+        }
+    }
+}
+
+#[test]
+fn new_word_rises_from_blur_and_settles_without_affecting_later_frames() {
+    let mut letters = image::GrayImage::new(80, 24);
+    for x in [8, 68] {
+        for y in 4..16 {
+            letters[(x, y)][0] = 230;
+        }
+    }
+    let mut start = letters.clone();
+    reveal_word(&mut start, Duration::ZERO, 1.);
+    assert!(start.iter().all(|&v| v == 0));
+    let mut mid = letters.clone();
+    reveal_word(&mut mid, Duration::from_millis(85), 1.);
+    assert!(mid[(8, 12)][0] > mid[(68, 12)][0]);
+    assert!(mid[(9, 17)][0] > 0);
+    let mut settled = letters.clone();
+    reveal_word(&mut settled, WORD_ENTRANCE, 1.);
+    assert_eq!(settled, letters);
+}
+
 pub fn ease(fraction: f32) -> f32 {
     let t = fraction.clamp(0., 1.);
     t * t * (3. - 2. * t)

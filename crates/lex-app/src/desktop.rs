@@ -1246,6 +1246,7 @@ enum VoiceWork {
 }
 
 struct InputLoop {
+    listening_cue: Option<lex_audio::tts::ListeningCue>,
     audio: crate::voice_input::Service,
     pending_voice: Option<VoiceWork>,
     explorer_followup: Option<(system_control::Window, std::path::PathBuf)>,
@@ -1267,6 +1268,7 @@ impl InputLoop {
     fn new(audio: crate::voice_input::Service) -> Self {
         Self {
             audio,
+            listening_cue: None,
             pending_voice: None,
             explorer_followup: None,
             finish_requested: false,
@@ -1312,6 +1314,14 @@ impl InputLoop {
         let mut dictation_active = false;
         models.sections.dictation_available(false);
         while !*tray.exit.borrow() {
+            // A short key tap can finish before the device has played the cue.
+            if self
+                .listening_cue
+                .as_ref()
+                .is_some_and(lex_audio::tts::ListeningCue::finished)
+            {
+                self.listening_cue = None;
+            }
             if !asr_reported {
                 if let Some(status) = models.local.parakeet().and_then(|worker| worker.status()) {
                     match status {
@@ -2001,7 +2011,26 @@ impl InputLoop {
                         // Retain partial PCM until key-up, exactly as before.
                         match self.audio.read_microphone(now) {
                             Ok(true) if !self.dictation_paused => {
+                                // Signal readiness only after the first live frame arrives.
+                                let opening = matches!(
+                                    self.input,
+                                    Input::Held {
+                                        mode: VoiceMode::Command,
+                                        auto: false,
+                                        ..
+                                    }
+                                ) && !self.audio.has_recording();
                                 let result = self.feed_captured(chat, models, now);
+                                if opening && result.is_ok() && self.audio.has_recording() {
+                                    self.listening_cue = crate::cues::listening();
+                                    let output = if self.listening_cue.is_some() {
+                                        "voice"
+                                    } else {
+                                        "system"
+                                    };
+                                    trace
+                                        .event(json!({"event":"listening_cue","output":output}))?;
+                                }
                                 self.recover_input(result, chat, tray, trace, models)?;
                             }
                             Ok(_) => {}
@@ -2186,8 +2215,29 @@ impl InputLoop {
                 models.feedback.set(message);
                 tray.notify("LEX · Озвучивание", message);
             }
-            if let Some((mut answer, mut outcome)) = chat.take_reply() {
-                if let Some(selection) = models.execution.take_editing() {
+            if let Some((mut answer, mut outcome, limited)) = chat.take_reply() {
+                if limited {
+                    // A partial generation must never replace selected text or be pasted.
+                    let editing = models.execution.take_editing().is_some();
+                    let writing = models.execution.take_writing().is_some();
+                    chat.set_voice(models.user.general().tts_enabled);
+                    models.recent_command = None;
+                    let typed = models.workspace.finish_partial(&answer);
+                    if editing || writing {
+                        chat.show_outcome(
+                            VoiceState::Error,
+                            "Текст не вставлен. Достигнут предел длины ответа.",
+                        );
+                    }
+                    tray.show_answer(
+                        answer,
+                        !typed
+                            && !editing
+                            && !writing
+                            && (!models.user.general().tts_enabled || chat.speech_unavailable()),
+                    );
+                    trace.event(json!({"event":"reply_length_limit","typed":typed,"editing":editing,"writing":writing}))?;
+                } else if let Some(selection) = models.execution.take_editing() {
                     chat.set_voice(models.user.general().tts_enabled);
                     let replacement = answer.trim();
                     let result = if replacement.is_empty() {
@@ -2478,6 +2528,7 @@ impl InputLoop {
     }
 
     fn reset_input(&mut self) {
+        self.listening_cue = None;
         self.pending_voice = None;
         self.explorer_followup = None;
         self.finish_requested = false;
@@ -2531,7 +2582,9 @@ impl InputLoop {
         let pcm = self.audio.take_recording();
         // A complete Vosk time query needs no second transcription or model load.
         if mode == VoiceMode::Command && models.actions.can_answer_spoken_time(&text) {
-            crate::cues::Cue::Accepted.play();
+            if auto {
+                crate::cues::Cue::Accepted.play();
+            }
             return self.submit_recognition(chat, trace, models, mode, source, text, 0);
         }
         if mode == VoiceMode::Command
@@ -2603,9 +2656,6 @@ impl InputLoop {
             json!({"event":"asr_started","engine":started.engine,"source":source.label(),"warmed":started.warmed,"vad_tail_ms":tail,
                 "speech_tail_ms":started.speech_tail_ms}),
         )?;
-        if source == InputSource::RightAlt {
-            crate::cues::Cue::Accepted.play();
-        }
         chat.set_visual_state(VoiceState::Recognizing)?;
         Ok(true)
     }
@@ -2667,7 +2717,7 @@ impl InputLoop {
                     }
                     return self.reject_wake(chat);
                 };
-                normalize_voice_text(command)
+                normalize_voice_text(command, active.mode)
             }
             Ok((text, fast)) => {
                 if fast {
@@ -2678,7 +2728,7 @@ impl InputLoop {
                     };
                     trace.event(json!({"event":event}))?;
                 }
-                normalize_voice_text(&text)
+                normalize_voice_text(&text, active.mode)
             }
             Err(error) => {
                 trace.event(json!({"event":"asr_error","engine":active.engine,"source":active.source.label(),"error":error}))?;
@@ -2766,7 +2816,7 @@ impl InputLoop {
                 if let Some(command) = strip_wake_word(&text) {
                     self.targets.expected_directory = None;
                     self.explorer_followup = None;
-                    text = normalize_voice_text(command);
+                    text = normalize_voice_text(command, mode);
                 }
                 if text.trim().is_empty() {
                     chat.set_visual_state(VoiceState::Idle)?;
@@ -2817,7 +2867,7 @@ impl InputLoop {
                     models,
                     mode,
                     InputSource::Wake,
-                    normalize_voice_text(command),
+                    normalize_voice_text(command, mode),
                     tail,
                 );
             }
@@ -3321,6 +3371,24 @@ fn dictation_text(text: &str, mode: VoiceMode) -> std::borrow::Cow<'_, str> {
         }
     }
     text.into()
+}
+
+#[cfg(test)]
+#[test]
+fn spoken_punctuation_separates_numbers_outside_commands() {
+    let mode = VoiceMode::Dictate;
+    let heard = normalize_voice_text(" Двадцать, пять. ", mode);
+    assert_eq!(dictation_text(&heard, mode), "20, 5.");
+    for mode in [VoiceMode::Dictate, VoiceMode::Write, VoiceMode::Selection] {
+        assert_eq!(normalize_voice_text(" Привет, мир! ", mode), "Привет, мир!");
+        assert_eq!(
+            normalize_voice_text("Важно: позвонить", mode),
+            "Важно: позвонить"
+        );
+    }
+    let mode = VoiceMode::Command;
+    let command = normalize_voice_text("Продиктуй, двадцать, пять.", mode);
+    assert_eq!(dictation_text(&command, mode), "Продиктуй 20, 5.");
 }
 
 #[cfg(test)]

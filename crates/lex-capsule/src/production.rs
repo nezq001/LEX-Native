@@ -300,6 +300,7 @@ pub(super) struct ProductionScene {
     correction: Option<Correction>,
     answer: String,
     answer_until: Option<Instant>,
+    word_started: Option<Instant>,
     answer_reveal: AnswerReveal,
     text_frame: Instant,
     pose: Option<Pose>,
@@ -389,6 +390,7 @@ impl ProductionScene {
             correction: None,
             answer: String::new(),
             answer_until: None,
+            word_started: None,
             answer_reveal: AnswerReveal::new(),
             text_frame: now,
             pose: None,
@@ -542,6 +544,20 @@ impl ProductionScene {
             )
             .map(|mut frame| {
                 frame.body.thinking = self.capsule.get_thinking();
+                if let Some(start) = self
+                    .word_started
+                    .filter(|_| self.capsule.get_answer_visible())
+                {
+                    frame.entering = Some(EnteringWord {
+                        elapsed: now.saturating_duration_since(start),
+                        width: self.capsule.get_entering_width(),
+                        height: self.capsule.get_entering_height(),
+                        bottom: self.capsule.get_transcript_y()
+                            + self.capsule.get_answer_content_height()
+                            - self.capsule.get_answer_scroll()
+                            - 7.,
+                    });
+                }
                 frame
             }),
             submission,
@@ -558,6 +574,7 @@ impl ProductionScene {
             || self.prompt_size.running()
             || self.correction.is_some()
             || self.answer_reveal.running()
+            || self.word_started.is_some()
             || self.window.has_active_animations()
             || !self.reduced
                 && self.morph.target != Pose::MINIMAL
@@ -627,6 +644,7 @@ impl ProductionScene {
     ) -> Option<Frame<'a>> {
         pose.map(|pose| Frame {
             body: Body::with_pressure(pose, pressure),
+            entering: None,
             track,
             lyrics,
             position,
@@ -637,6 +655,7 @@ impl ProductionScene {
 
     fn clear_answer(&mut self) {
         self.answer.clear();
+        self.word_started = None;
         self.answer_until = None;
         self.capsule.set_answer_scroll(0.);
     }
@@ -656,6 +675,15 @@ impl ProductionScene {
         }
         if self.answer_until.is_some_and(|until| now >= until) {
             self.clear_answer();
+        }
+        if let Some(start) = self.word_started {
+            if self.state != VoiceState::Speaking
+                || self.reduced
+                || now.saturating_duration_since(start) >= crate::motion::WORD_ENTRANCE
+            {
+                self.word_started = None;
+            }
+            self.window.request_redraw();
         }
         let answer = !self.collapsed && !self.answer.is_empty();
         let thinking = !self.collapsed && self.state == VoiceState::Thinking;
@@ -791,6 +819,15 @@ impl ProductionScene {
                     self.playback.set(level, now);
                 }
             }
+            // A spoken command already has a full-size answer. Repeating it
+            // as a compact notice would change type size and move the card.
+            Update::Result(VoiceState::Success, text)
+                if self.answer_until.is_some()
+                    && !self.answer.is_empty()
+                    && self.answer.split_whitespace().eq(text.split_whitespace()) =>
+            {
+                self.eyes.react(now, 1.2);
+            }
             Update::Result(state, text) if !text.is_empty() => {
                 if state == VoiceState::Cancelled {
                     self.stop_voice_indicator(now);
@@ -837,7 +874,16 @@ impl ProductionScene {
                 self.transcript = text;
                 self.transcript_until = Some(now + Duration::from_secs(3));
             }
-            Update::Answer(text) if !text.trim().is_empty() => self.answer = text,
+            Update::Answer(text) if !text.trim().is_empty() && text != self.answer => {
+                self.word_started = None;
+                if self.state == VoiceState::Speaking && !self.reduced {
+                    if let Some(word) = text.split_whitespace().next_back() {
+                        self.capsule.set_entering_word(word.into());
+                        self.word_started = Some(now);
+                    }
+                }
+                self.answer = text;
+            }
             Update::Answer(_) => {}
             Update::Visualizer(enabled) => self.visualizer = enabled,
             Update::Display(device) => {
@@ -1629,8 +1675,16 @@ fn matching_control(start: i32, end: i32) -> i32 {
     }
 }
 
+struct EnteringWord {
+    elapsed: Duration,
+    width: f32,
+    height: f32,
+    bottom: f32,
+}
+
 pub(super) struct Frame<'a> {
     pub body: Body,
+    entering: Option<EnteringWord>,
     track: Option<&'a Track>,
     lyrics: Option<Option<&'a LyricsReply>>,
     position: i64,
@@ -1639,6 +1693,44 @@ pub(super) struct Frame<'a> {
 }
 
 impl Frame<'_> {
+    pub(super) fn animate_reply(
+        &self,
+        pixels: &mut [PremultipliedRgbaColor],
+        stride: u32,
+        scale: f32,
+    ) {
+        let Some(word) = &self.entering else { return };
+        // Keep Slint's final wrapping. Only the ink of the incoming word moves.
+        let px = |dip: f32| (dip * scale).round() as u32;
+        let y = px(word.bottom - word.height);
+        let h = px(word.bottom).saturating_sub(y);
+        let left = px(SIZE.0 as f32 / 2. - 165.);
+        let right = px(SIZE.0 as f32 / 2. + 165.).min(stride);
+        if left >= right || h == 0 || y + h > pixels.len() as u32 / stride {
+            return;
+        }
+        let at = |col, row| ((y + row) * stride + col) as usize;
+        let Some(last) = (left..right)
+            .rev()
+            .find(|&x| (0..h).any(|r| pixels[at(x, r)].red > 48))
+        else {
+            return;
+        };
+        let x = (last + 1).saturating_sub(px(word.width)).max(left);
+        let w = (last + 1 + px(1.)).min(right) - x;
+        const BG: u8 = 0x1b;
+        let mut ink = image::GrayImage::from_fn(w, h, |col, row| {
+            image::Luma([pixels[at(x + col, row)].red.saturating_sub(BG)])
+        });
+        crate::motion::reveal_word(&mut ink, word.elapsed, scale);
+        for (col, row, value) in ink.enumerate_pixels() {
+            let p = &mut pixels[at(x + col, row)];
+            p.red = BG.saturating_add(value[0]);
+            p.green = p.red;
+            p.blue = p.red;
+        }
+    }
+
     pub(super) fn labels(&self) -> [crate::win::Label<'_>; 11] {
         use crate::win::Label;
         let label = |text, width, top, opacity, centered, offset| Label {
@@ -1886,6 +1978,73 @@ mod tests {
         scene.next_poll = Instant::now() + Duration::from_secs(20);
         scene.receive(Update::State(VoiceState::Thinking));
         scene.update(Instant::now());
+        scene.receive(Update::State(VoiceState::Speaking));
+        scene.reduced = false;
+        scene.receive(Update::Answer("Синхронизация".into()));
+        let start = scene.word_started.unwrap();
+        let mut samples = Vec::new();
+        for elapsed in [0, 90, 300] {
+            let now = start + Duration::from_millis(elapsed);
+            scene.update(now);
+            scene.draw(now, None).unwrap();
+            assert!(scene.capsule.get_entering_width() > 0.);
+            let scale = scene.layout.render_dpi as f32 / 96.;
+            let top = ((scene.capsule.get_transcript_y() + 7.) * scale).round() as usize;
+            let rows = (scene.capsule.get_entering_height() * scale).round() as usize;
+            let bright = scene
+                .layout
+                .pixels
+                .chunks(scene.layout.width as usize)
+                .skip(top)
+                .take(rows)
+                .flat_map(|line| &line[(115. * scale) as usize..(445. * scale) as usize])
+                .filter(|p| p.red > 60)
+                .count();
+            samples.push(bright);
+        }
+        assert!(
+            samples[0] < samples[1] && samples[1] < samples[2],
+            "{samples:?}"
+        );
+        assert!(scene.word_started.is_none());
+        let time = "Сейчас 12:34.";
+        scene.reduced = true;
+        scene.receive(Update::Answer(time.into()));
+        scene.update(Instant::now());
+        scene.draw(Instant::now(), None).unwrap();
+        let answer_card = |scene: &ProductionScene| {
+            let ui = &scene.capsule;
+            assert!(ui.get_answer_visible());
+            assert!(ui.get_notice_text().is_empty());
+            assert_eq!(ui.get_answer_text().as_str(), time);
+            let top =
+                (ui.get_transcript_y() * scene.layout.render_dpi as f32 / 96.).round() as usize;
+            let ink: Vec<_> = scene
+                .layout
+                .pixels
+                .iter()
+                .skip(top * scene.layout.width as usize)
+                .map(|p| p.red)
+                .collect();
+            (
+                ui.get_type_body(),
+                ui.get_transcript_y(),
+                ui.get_answer_width(),
+                ui.get_answer_height(),
+                ink,
+            )
+        };
+        let before = answer_card(&scene);
+        scene.receive(Update::State(VoiceState::Idle));
+        scene.receive(Update::Result(VoiceState::Success, time.into()));
+        scene.update(Instant::now());
+        scene.draw(Instant::now(), None).unwrap();
+        assert!(
+            before == answer_card(&scene),
+            "spoken reply changed size or pixels after completion"
+        );
+        scene.receive(Update::Result(VoiceState::Success, "Готово".into()));
+        assert!(scene.answer.is_empty());
         scene.receive(Update::State(VoiceState::Speaking));
         let text = "Ответ на вопрос о процессоре и памяти. ".repeat(35);
         scene.receive(Update::Answer(text.clone()));
