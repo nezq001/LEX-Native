@@ -70,6 +70,8 @@ const IMPORT_HEIGHT: i32 = 80;
 const SHORTCUTS_TOP: i32 = 259 + SETTINGS_GROUP_SPAN;
 const IMPORT_TOP: i32 = 301 + SETTINGS_GROUP_SPAN;
 const CATEGORY: usize = 440;
+pub(crate) const INTERFACE: usize = CATEGORY + 5;
+pub(crate) const DEVELOPER: usize = CATEGORY + 8;
 const CATEGORIES: [&str; 10] = [
     "Общие",
     "Голос и озвучивание",
@@ -98,10 +100,11 @@ const DESCRIPTIONS: [&str; 10] = [
     "Оформление и скорость интерфейса",
     "Справка, обновления и перенос бесед",
     "Игровые карточки, состояние игры и показатели",
-    "Интеграции и локальные сессии агентов",
+    "Управление инструментами разработчика",
     "Разрешения приложений на использование микрофона",
 ];
 const CATEGORY_ACTION: usize = 480;
+const DEVELOPER_TAB: usize = 503;
 const WINDOWS_STARTUP: usize = 498;
 const WINDOWS_MOTION: usize = 499;
 const WINDOWS_SCALE: usize = 500;
@@ -774,6 +777,14 @@ pub(crate) fn embed(
         for (id, label, _) in WINDOWS_PREFERENCES {
             control(w!("BUTTON"), label, button, id as isize, Voice, [0; 4]);
         }
+        let developer = control(
+            w!("BUTTON"),
+            w!("Показывать Developer в навигации"),
+            WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32),
+            DEVELOPER_TAB as isize,
+            Voice,
+            [0, 0, 1, 1],
+        );
         let speech = control(
             w!("BUTTON"),
             w!("Озвучивать ответы"),
@@ -968,6 +979,7 @@ pub(crate) fn embed(
             [0, 0, 1, 1],
         );
         if [
+            developer,
             mic,
             display,
             headphones,
@@ -1104,6 +1116,13 @@ pub(crate) fn embed(
         for field in [key, session_timeout, palette_key, file] {
             controls::install_edit(field);
         }
+        SendMessageW(
+            developer,
+            BM_SETCHECK,
+            WPARAM(usize::from(crate::workspace::developer_visible(root))),
+            LPARAM(0),
+        );
+        controls::install(developer, controls::Kind::Switch);
         controls::install(speech, controls::Kind::Switch);
         controls::install(headphones, controls::Kind::Checkbox);
         controls::install(session_slider, controls::Kind::Slider);
@@ -1366,7 +1385,7 @@ impl Panel {
                         (6, CHECK_UPDATES) => Some([12, 88, col, 42]),
                         (6, ABOUT) => Some([24 + col, 88, col, 42]),
                         (6, IMPORT_SECTION) => Some([12, 168, w, 32]),
-                        (7..=9, CATEGORY_ACTION) => Some([12, 88, w, 74]),
+                        (8, DEVELOPER_TAB) | (7 | 9, CATEGORY_ACTION) => Some([12, 88, w, 74]),
                         (_, 408) => Some([12, feedback_top(self.category), w, 46]),
                         _ => None,
                     };
@@ -1612,6 +1631,18 @@ impl Panel {
             },
             MODEL_PACKS => {
                 crate::model_packs_window::show(unsafe { GetParent(window) }, self.models.clone());
+            }
+            DEVELOPER_TAB => {
+                let enabled = unsafe {
+                    SendMessageW(
+                        GetDlgItem(window, DEVELOPER_TAB as i32),
+                        BM_GETCHECK,
+                        WPARAM(0),
+                        LPARAM(0),
+                    )
+                    .0 == BST_CHECKED.0 as isize
+                };
+                let _ = self.sender.send(Command::DeveloperTab(enabled));
             }
             SPEAK_ANSWERS => {
                 let enabled = unsafe {
@@ -1971,9 +2002,6 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, w: WPARAM, l: LPAR
                         (7, CATEGORY_ACTION) => {
                             Some((controls::ICON_GAME, "Состояние игры и контекстные карточки"))
                         }
-                        (8, CATEGORY_ACTION) => {
-                            Some((controls::ICON_CODE, "Провайдеры и локальная история сессий"))
-                        }
                         (9, CATEGORY_ACTION) => Some((
                             controls::ICON_VOICE,
                             "Управление доступом приложений к микрофону",
@@ -2031,12 +2059,12 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, w: WPARAM, l: LPAR
                     panel.scroll = 0;
                     panel.wheel_remainder = 0;
                 }
-                if panel.category >= 7 {
-                    let caption = [
-                        "Открыть Gaming Copilot",
-                        "Открыть Developer Hub",
-                        "Доступ к микрофону в Windows",
-                    ][panel.category - 7];
+                if matches!(panel.category, 7 | 9) {
+                    let caption = if panel.category == 7 {
+                        "Открыть Gaming Copilot"
+                    } else {
+                        "Доступ к микрофону в Windows"
+                    };
                     set_text(GetDlgItem(window, CATEGORY_ACTION as i32), caption);
                 }
                 set_text(
@@ -2065,14 +2093,10 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, w: WPARAM, l: LPAR
             },
             WM_COMMAND if w.0 == CATEGORY_ACTION => unsafe {
                 match (*panel).category {
-                    7 | 8 => {
-                        let command = if (*panel).category == 7 {
-                            crate::workspace::section_command(
-                                crate::workspace_navigation::Section::Gaming,
-                            )
-                        } else {
-                            106
-                        };
+                    7 => {
+                        let command = crate::workspace::section_command(
+                            crate::workspace_navigation::Section::Gaming,
+                        );
                         let _ =
                             PostMessageW(GetParent(window), WM_COMMAND, WPARAM(command), LPARAM(0));
                     }

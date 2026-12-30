@@ -93,8 +93,20 @@ pub(crate) const INLINE_NOTICE: u32 = WM_APP + 13;
 const RESULT_EXPIRY: usize = 2;
 const PALETTE_TIMER: usize = 3;
 const INDICATOR_TIMER: usize = 5;
-const BOTTOM_NAV_IDS: [usize; 6] = [HOME, CONVERSATION, TOOLS, 106, GAMING, 109];
-const TAB_WEIGHTS: [f32; 6] = [1.0, 1.08, 1.27, 1.35, 1.02, 1.14];
+const DEVELOPER: usize = 106;
+const SETTINGS: usize = 109;
+
+fn tabs(developer: bool) -> &'static [usize] {
+    if developer {
+        &[HOME, CONVERSATION, TOOLS, GAMING, DEVELOPER, SETTINGS]
+    } else {
+        &[HOME, CONVERSATION, TOOLS, GAMING, SETTINGS]
+    }
+}
+
+pub(crate) fn developer_visible(root: &Path) -> bool {
+    profile::read(&root.join("developer-tab.json")).unwrap_or_default()
+}
 fn tools_body_left(client_width: i32) -> i32 {
     (client_width * 23 / 100).clamp(218, 288) + 20
 }
@@ -173,14 +185,16 @@ const RAIL_NAVIGATE: u32 = WM_APP + 18;
 const POSITION_REPLY_ACTIONS: u32 = WM_APP + 28;
 const COMPOSER_REFLOW: u32 = WM_APP + 29;
 pub(crate) const POWER_NOTICE: u32 = WM_APP + 14;
-const STATIC_CENTER: WINDOW_STYLE = WINDOW_STYLE(1);
+
 const HOME: usize = 320;
-const CONVERSATION: usize = 322;
+pub(crate) const CONVERSATION: usize = 322;
+const OPEN_DICTATION: usize = 343;
 const HISTORY: usize = 323;
 const NEWS: usize = 324;
 pub(crate) const HELP: usize = 325;
-const SCREEN: usize = 326;
-const TELEGRAM: usize = 327;
+const ALL_HISTORY: usize = 326;
+pub(crate) const CAPSULE_OPTIONS: usize = 342;
+const WORK_MODES: usize = 327;
 const ORGANIZER: usize = 328;
 const GAMING: usize = 329;
 pub(crate) const DOCUMENTS: usize = 359;
@@ -218,6 +232,7 @@ const GAME_DETAILS: usize = 495;
 const TOOLS_TOP_INSET: i32 = 24;
 const QUICK_DICTATION: usize = 372;
 const HEADER_NOTICE: usize = 410;
+const HEADER_PROFILE: usize = 344;
 
 use crate::ui_theme::{
     BG, BORDER, FOCUS, HOVER, MUTED, PRESSED, ROW_RADIUS, SPACING, SURFACE as FIELD, TEXT as FG,
@@ -253,6 +268,9 @@ pub(crate) struct View(
 
 #[derive(Default)]
 struct Sections {
+    tts_enabled: Option<bool>,
+    model: Option<crate::performance::Profile>,
+    developer_tab: bool,
     organizer: organizer::Snapshot,
     gaming: String,
     gaming_load: crate::performance::Load,
@@ -269,6 +287,17 @@ struct Sections {
 }
 
 impl View {
+    pub(crate) fn developer_tab(&self) -> bool {
+        self.1.lock().is_ok_and(|s| s.developer_tab)
+    }
+
+    pub(crate) fn home_state(&self, tts: bool, model: Option<crate::performance::Profile>) {
+        if let Ok(mut s) = self.1.lock() {
+            s.tts_enabled = Some(tts);
+            s.model = model;
+        }
+    }
+
     pub(crate) fn palette_apps(&self, apps: Vec<String>) {
         if let Ok(mut sections) = self.1.lock() {
             sections.palette_apps = apps;
@@ -375,6 +404,18 @@ struct Snapshot {
     busy: bool,
 }
 
+impl Snapshot {
+    // The waiting indicator belongs to the view, never to history or a cancelled draft.
+    fn displayed_draft(&self) -> &str {
+        if self.busy && self.draft.is_empty() && self.speaker_marks.last().is_some_and(|row| !row.2)
+        {
+            "Думаю…"
+        } else {
+            &self.draft
+        }
+    }
+}
+
 pub(crate) struct Workspace {
     queued: VecDeque<String>,
     history: crate::dialogue_context::Service,
@@ -390,6 +431,7 @@ impl Workspace {
         recent.retain(|phrase| !phrase.is_empty() && phrase.len() <= 256);
         recent.truncate(20);
         if let Ok(mut sections) = view.1.lock() {
+            sections.developer_tab = path.parent().is_some_and(developer_visible);
             sections.palette_recent.clone_from(&recent);
             sections.palette_revision = sections.palette_revision.wrapping_add(1);
         }
@@ -426,6 +468,15 @@ impl Workspace {
             return None;
         }
         self.queued.pop_front()
+    }
+
+    pub(crate) fn set_developer_tab(&self, enabled: bool) -> io::Result<()> {
+        profile::write(&self.path.with_file_name("developer-tab.json"), &enabled)?;
+        if let Ok(mut sections) = self.view.1.lock() {
+            sections.developer_tab = enabled;
+            sections.palette_revision = sections.palette_revision.wrapping_add(1);
+        }
+        Ok(())
     }
 
     pub(crate) fn remember_command(&mut self, phrase: String) -> io::Result<()> {
@@ -630,13 +681,35 @@ mod history_presenter_tests {
     use super::*;
 
     #[test]
+    fn developer_nav_is_opt_in_and_profile_local() {
+        let p = crate::test_profile::TestProfile::new();
+        let file = p.path().join("conversations.json");
+        let w = Workspace::open(file.clone(), View::default());
+        assert!(!developer_visible(p.path()));
+        assert_eq!(tabs(false), [HOME, CONVERSATION, TOOLS, GAMING, SETTINGS]);
+        w.set_developer_tab(true).unwrap();
+        let v = View::default();
+        let restored = Workspace::open(file, v.clone());
+        assert!(v.1.lock().unwrap().developer_tab);
+        assert_eq!(&tabs(true)[3..], &[GAMING, DEVELOPER, SETTINGS]);
+        restored.set_developer_tab(false).unwrap();
+        assert!(!developer_visible(p.path()));
+    }
+
+    #[test]
     fn cancelled_stream_survives_reload_but_does_not_enter_model_context() {
         let profile = crate::test_profile::TestProfile::new();
         let path = profile.path().join("conversations.json");
         let view = View::default();
         let mut chat = Workspace::open(path.clone(), view.clone());
+        chat.begin("Ожидание".into(), true);
+        assert_eq!(view.0.lock().unwrap().displayed_draft(), "Думаю…");
+        chat.cancel();
+        assert!(view.0.lock().unwrap().displayed_draft().is_empty());
+        assert!(!view.0.lock().unwrap().transcript.contains("Думаю…"));
         chat.begin("Планеты".into(), true);
         chat.stream("Одна\nДве ");
+        assert_eq!(view.0.lock().unwrap().displayed_draft(), "Одна\r\nДве ");
         chat.enqueue("Пропустить".into());
         chat.cancel();
         assert!(!chat.finish("Опоздавший ответ"));
@@ -729,6 +802,12 @@ struct Panel {
     spoken_anchor: Option<Range<usize>>,
     spoken_text: String,
     home_status: HomeStatus,
+    dictation_open: bool,
+    indicators: (
+        Option<bool>,
+        Option<bool>,
+        Option<crate::performance::Profile>,
+    ),
     home_status_motion: Tween,
     goo: GooMenu,
     date_controls: [HWND; 7],
@@ -866,6 +945,7 @@ impl GooMenu {
 }
 
 struct BottomNav {
+    developer: bool,
     pop: Spring,
     pill_x: Spring,
     pill_width: Spring,
@@ -878,6 +958,7 @@ struct BottomNav {
 impl BottomNav {
     fn new() -> Self {
         Self {
+            developer: false,
             pop: Spring::new(1., 520., 14.),
             pill_x: Spring::new(0., 340., 28.),
             pill_width: Spring::new(0., 340., 28.),
@@ -896,7 +977,8 @@ impl BottomNav {
             }
             let dpi = crate::ui_theme::window_dpi(window).max(96) as f32 / 96.;
             let px = |value: f32| (value * dpi).round() as i32;
-            let index = BOTTOM_NAV_IDS
+            let ids = tabs(self.developer);
+            let index = ids
                 .iter()
                 .position(|&candidate| candidate == id)
                 .unwrap_or(0);
@@ -910,11 +992,11 @@ impl BottomNav {
             let dt = elapsed(Instant::now(), &mut self.tick);
             self.pop.advance(dt, reduced);
             let client_width = client.right as f32 / dpi;
-            let span = (client_width * 0.78)
-                .clamp(700., 1194.)
+            let span = (client_width * (1040. / 1536.))
+                .clamp(700., 1040.)
                 .min(client_width - 20.);
             let left = (client_width - span) * 0.5;
-            let tab_unit = (span - 28.) / TAB_WEIGHTS.iter().sum::<f32>();
+            let width = (span - 16.) / ids.len() as f32;
             let top = client.bottom - px(78.);
             let old_frame = self.frame;
             self.frame = RECT {
@@ -924,8 +1006,11 @@ impl BottomNav {
                 bottom: top + px(64.),
             };
             let mut x = 8.;
-            for (index, &id) in BOTTOM_NAV_IDS.iter().enumerate() {
-                let width = TAB_WEIGHTS[index] * tab_unit;
+            let _ = ShowWindow(
+                GetDlgItem(window, DEVELOPER as i32),
+                if self.developer { SW_SHOWNA } else { SW_HIDE },
+            );
+            for (index, &id) in ids.iter().enumerate() {
                 if index == self.selected {
                     self.pill_x.aim(x);
                     self.pill_width.aim(width);
@@ -943,12 +1028,11 @@ impl BottomNav {
                         SWP_NOACTIVATE | SWP_NOZORDER,
                     );
                 }
-                x += width + 2.;
+                x += width;
             }
-            self.pill_x
-                .advance(dt, reduced || old_frame == RECT::default());
+            self.pill_x.advance(dt, reduced || old_frame != self.frame);
             self.pill_width
-                .advance(dt, reduced || old_frame == RECT::default());
+                .advance(dt, reduced || old_frame != self.frame);
             let x = left + self.pill_x.value.clamp(3., (span - 8.).max(3.));
             let right = (x + self.pill_width.value).min(left + span - 3.);
             let old_pill = self.pill;
@@ -965,7 +1049,7 @@ impl BottomNav {
                 let _ = UnionRect(&mut dirty, &old_pill, &self.pill);
             }
             // Paint child backgrounds and glyphs in the same invalidation. The
-            // six native button windows keep their geometry during a transition.
+            // native button windows keep their geometry during a transition.
             let _ = RedrawWindow(window, Some(&dirty), None, RDW_INVALIDATE | RDW_ALLCHILDREN);
             let running = self.pop.running() || self.pill_x.running() || self.pill_width.running();
             if !running {
@@ -982,6 +1066,7 @@ pub(crate) fn draw_sidebar_icon(dc: HDC, id: usize, rect: RECT, dpi: i32, color:
 
     let svg = match id {
         HOME => include_str!("../assets/neat/home.svg"),
+        HEADER_PROFILE => include_str!("../assets/neat/user.svg"),
         HEADER_NOTICE => include_str!("../assets/neat/notification.svg"),
         411 | DICTATION_TITLE => include_str!("../assets/neat/microphone.svg"),
         CONVERSATION => include_str!("../assets/neat/message-circle.svg"),
@@ -1115,7 +1200,7 @@ pub(crate) fn show(
             ..Default::default()
         });
         let window = CreateWindowExW(
-            WINDOW_EX_STYLE(0),
+            WS_EX_APPWINDOW,
             class,
             w!("LEX Native"),
             WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
@@ -1123,7 +1208,8 @@ pub(crate) fn show(
             CW_USEDEFAULT,
             1060,
             680,
-            owner,
+            // The hidden tray receives commands but must not own the main window.
+            HWND::default(),
             None,
             instance,
             None,
@@ -1250,7 +1336,7 @@ pub(crate) fn show(
         let sidebar = [
             (w!("STATIC"), w!("LEX"), WINDOW_STYLE(0), 310),
             (w!("STATIC"), w!("Главная"), WINDOW_STYLE(0), 311),
-            (w!("BUTTON"), w!("Developer Hub"), button, NAV[0]),
+            (w!("BUTTON"), w!("Developer"), button, NAV[0]),
             (w!("BUTTON"), w!("Настройки"), button, NAV[1]),
             (w!("BUTTON"), w!("Веб-источники"), button, NAV[2]),
             (
@@ -1289,6 +1375,12 @@ pub(crate) fn show(
         ]
         .map(create);
         let _ = create((w!("BUTTON"), w!("Уведомления"), button, HEADER_NOTICE));
+        let _ = create((
+            w!("BUTTON"),
+            w!("Настройки профиля"),
+            button,
+            HEADER_PROFILE,
+        ));
         let tools_button = create((w!("BUTTON"), w!("Инструменты"), button, TOOLS));
         let home = [
             (
@@ -1303,10 +1395,15 @@ pub(crate) fn show(
                 WINDOW_STYLE(0x000d),
                 HOME_STATUS,
             ),
-            (w!("STATIC"), w!("Что хотите сделать?"), STATIC_CENTER, 342),
-            (w!("BUTTON"), w!("Открой Telegram"), button, TELEGRAM),
-            (w!("BUTTON"), w!("Что на экране?"), button, SCREEN),
-            (w!("BUTTON"), w!("Запиши текст"), button, QUICK_DICTATION),
+            (
+                w!("BUTTON"),
+                w!("Настроить капсулу"),
+                button,
+                CAPSULE_OPTIONS,
+            ),
+            (w!("BUTTON"), w!("Режимы работы"), button, WORK_MODES),
+            (w!("BUTTON"), w!("Вся история →"), button, ALL_HISTORY),
+            (w!("BUTTON"), w!("Диктовка"), button, QUICK_DICTATION),
         ]
         .map(create);
         use windows::Win32::UI::Controls::{
@@ -1544,15 +1641,6 @@ pub(crate) fn show(
             TOOL_LIBRARY_CARD,
         ));
         let documents_tab = create((w!("BUTTON"), w!("Библиотека документов"), button, DOCUMENTS));
-        let heading_font = crate::typography::at(window, lex_capsule::typography::Role::Heading);
-        if heading_font.0 != 0 {
-            SendMessageW(
-                home[2],
-                WM_SETFONT,
-                WPARAM(heading_font.0 as usize),
-                LPARAM(0),
-            );
-        }
         let track_font = crate::typography::at(window, lex_capsule::typography::Role::Heading);
         let _ = SendMessageW(
             music_controls[0],
@@ -1618,8 +1706,8 @@ pub(crate) fn show(
             sidebar[8],
             sidebar[9],
             tools_button,
-            sidebar[2],
             sidebar[14],
+            sidebar[2],
             sidebar[3],
             sidebar[5],
             sidebar[6],
@@ -1663,6 +1751,8 @@ pub(crate) fn show(
             spoken_anchor: None,
             spoken_text: String::new(),
             home_status: HomeStatus::Starting,
+            dictation_open: false,
+            indicators: (None, None, None),
             home_status_motion: Tween::new(Instant::now()),
             goo: GooMenu::new(goo_button),
             date_controls,
@@ -1724,15 +1814,16 @@ pub(crate) fn show(
             copy_feedback: messages::CopyFeedback::new(),
             rich_transcript,
         });
-        panel.refresh();
+        panel.rail.developer = panel.view.developer_tab();
         panel.refresh_updates();
         panel.set_page(window, Page::Home);
+        panel.refresh();
         SetWindowLongPtrW(window, GWLP_USERDATA, Box::into_raw(panel) as isize);
         SetTimer(window, 1, 120, None);
         slot.set(window);
         let _ = ShowWindow(window, SW_SHOW);
         let _ = SetForegroundWindow(window);
-        let _ = SetFocus(controls[3]);
+        let _ = SetFocus(home[2]);
         window
     }
 }
@@ -1787,10 +1878,9 @@ fn palette_morph_keeps_the_source_button_and_reaches_the_search_field() {
 impl Panel {
     fn sidebar_destination(&self, window: HWND, focused: HWND, key: u16) -> Option<HWND> {
         let id = unsafe { GetDlgCtrlID(focused) } as usize;
-        let current = BOTTOM_NAV_IDS
-            .iter()
-            .position(|&candidate| candidate == id)?;
-        let last = BOTTOM_NAV_IDS.len() - 1;
+        let ids = tabs(self.rail.developer);
+        let current = ids.iter().position(|&candidate| candidate == id)?;
+        let last = ids.len() - 1;
         let next = match key {
             key if key == VK_UP.0 || key == VK_LEFT.0 => current.saturating_sub(1),
             key if key == VK_DOWN.0 || key == VK_RIGHT.0 => (current + 1).min(last),
@@ -1798,7 +1888,7 @@ impl Panel {
             key if key == VK_END.0 => last,
             _ => return None,
         };
-        Some(unsafe { GetDlgItem(window, BOTTOM_NAV_IDS[next] as i32) })
+        Some(unsafe { GetDlgItem(window, ids[next] as i32) })
     }
 
     fn open_palette(&mut self, window: HWND, foreground: HWND) {
@@ -1896,10 +1986,7 @@ impl Panel {
                             && IsWindowEnabled(focus).as_bool()
                         {
                             focus
-                        } else if matches!(
-                            previous,
-                            Page::Home | Page::Conversation | Page::History
-                        ) {
+                        } else if matches!(previous, Page::Conversation | Page::History) {
                             self.controls[3]
                         } else {
                             window
@@ -1954,20 +2041,18 @@ impl Panel {
                 sections.palette_recent.clone(),
             )
         };
-        self.palette_items = palette::index(
-            &apps,
-            &self.view.3.palette_entries(),
-            &[
-                ("Настройки", 109),
-                ("История бесед", HISTORY),
-                ("Developer Hub", 106),
-                ("Дела и документы", ORGANIZER),
-                ("Библиотека документов", DOCUMENTS),
-                ("Команды и сценарии", CUSTOM_COMMANDS),
-                ("Справка", HELP),
-            ],
-            &recent,
-        );
+        let mut pages = vec![
+            ("Настройки", SETTINGS),
+            ("История бесед", HISTORY),
+            ("Дела и документы", ORGANIZER),
+            ("Библиотека документов", DOCUMENTS),
+            ("Команды и сценарии", CUSTOM_COMMANDS),
+            ("Справка", HELP),
+        ];
+        if self.rail.developer {
+            pages.push(("Developer Hub", DEVELOPER));
+        }
+        self.palette_items = palette::index(&apps, &self.view.3.palette_entries(), &pages, &recent);
         self.filter_palette();
     }
 
@@ -2087,7 +2172,7 @@ impl Panel {
         self.page = page;
         self.dictation_status = "";
         let (title, detail) = match page {
-            Page::Home => ("Привет, я LEX", "Твой локальный ИИ-помощник для работы, игр и творчества"),
+            Page::Home => ("", ""),
             Page::Section => (match self.section_id {
                 106 => "Developer Hub",
                 109 => "Настройки",
@@ -2098,12 +2183,12 @@ impl Panel {
                 _ => "Последний ответ",
             }, match self.section_id {
                 106 => "Интеграции, окружения и инструменты для разработки",
-                109 => "Персонализация, голос, модель и другие параметры",
+                109 => "Персонализация, голос, модели и другие параметры",
                 _ => "",
             }),
             Page::Organizer => ("Инструменты", "Работа с командами, источниками и документами"),
             Page::Tools => ("Инструменты", "Работа с командами, источниками и документами"),
-            Page::Gaming => ("Gaming Copilot", "Локальные подсказки по окну игры"),
+            Page::Gaming => ("Gaming", "Игровой помощник LEX"),
             Page::Palette => ("Палитра команд", "Поиск по командам Lex · ↑ ↓ выбрать · Enter выполнить · Esc закрыть"),
             Page::Conversation => ("Разговор", "Локальный диалог с сохранением контекста"),
             Page::History => ("История", "Выберите беседу или задайте период по местному времени"),
@@ -2121,27 +2206,20 @@ impl Panel {
                 let caption = self.power_notice.as_deref().unwrap_or(&self.update_message);
                 let _ = SetWindowTextW(self.sidebar[7], PCWSTR(wide(caption).as_ptr()));
             }
-            let chat = matches!(page, Page::Home | Page::Conversation | Page::History);
-            let dpi = crate::ui_theme::window_dpi(window).max(96);
-            let input_font = lex_capsule::typography::font(
-                lex_capsule::typography::Role::Body,
-                if page == Page::Home { dpi * 8 / 7 } else { dpi },
-            );
-            SendMessageW(
-                self.controls[3],
-                WM_SETFONT,
-                WPARAM(input_font.0 as usize),
-                LPARAM(1),
+            let chat = matches!(page, Page::Conversation | Page::History);
+            let _ = ShowWindow(
+                self.sidebar[1],
+                if page == Page::Home {
+                    SW_HIDE
+                } else {
+                    SW_SHOWNA
+                },
             );
             for control in self.compose_tools {
                 let _ = ShowWindow(control, if chat { SW_SHOWNA } else { SW_HIDE });
             }
-            for (index, handle) in self.controls.iter().enumerate() {
-                let show = chat
-                    && (page != Page::Home
-                        || !matches!(index, 0 | 1)
-                            && (index != 6 || IsWindowEnabled(self.controls[6]).as_bool()));
-                let _ = ShowWindow(*handle, if show { SW_SHOW } else { SW_HIDE });
+            for handle in self.controls {
+                let _ = ShowWindow(handle, if chat { SW_SHOW } else { SW_HIDE });
             }
             for handle in self.date_controls {
                 let _ = ShowWindow(
@@ -2169,14 +2247,18 @@ impl Panel {
                 );
             }
             for (index, handle) in self.home.iter().enumerate() {
-                let show = index == 0
-                    && (page != Page::Section || matches!(self.section_id, 106 | 109))
-                    || index == 1
-                        && matches!(
-                            page,
-                            Page::Home | Page::Section | Page::Organizer | Page::Tools
-                        )
-                    || page == Page::Home;
+                let show = match index {
+                    0 => {
+                        page != Page::Home
+                            && (page != Page::Section
+                                || matches!(self.section_id, DEVELOPER | SETTINGS))
+                    }
+                    1 => matches!(
+                        page,
+                        Page::Home | Page::Section | Page::Organizer | Page::Tools | Page::Gaming
+                    ),
+                    _ => page == Page::Home,
+                };
                 let _ = ShowWindow(*handle, if show { SW_SHOW } else { SW_HIDE });
             }
             let library = GetDlgItem(window, TOOL_LIBRARY_CARD as i32);
@@ -2282,7 +2364,7 @@ impl Panel {
             }
             self.resize(window);
             let _ = PostMessageW(window, COMPOSER_REFLOW, WPARAM(0), LPARAM(0));
-            self.update_empty_log();
+
             for button in self.sidebar {
                 if is_navigation_button(GetDlgCtrlID(button) as usize) {
                     let _ = InvalidateRect(button, None, false);
@@ -2296,7 +2378,7 @@ impl Panel {
     }
 
     fn position_reply_actions(&self, window: HWND) {
-        if !matches!(self.page, Page::Home | Page::Conversation | Page::History) {
+        if !matches!(self.page, Page::Conversation | Page::History) {
             return;
         }
         unsafe {
@@ -2377,28 +2459,6 @@ impl Panel {
             Page::Organizer => TOOLS,
             Page::Section if !matches!(self.section_id, 106 | 109) => TOOLS,
             _ => page.navigation_id(self.section_id),
-        }
-    }
-
-    fn update_empty_log(&self) {
-        let is_home = self.page == Page::Home;
-        let has_text = !self.transcript.trim().is_empty();
-        unsafe {
-            let _ = ShowWindow(
-                self.home[2],
-                if is_home && !has_text {
-                    SW_SHOW
-                } else {
-                    SW_HIDE
-                },
-            );
-            let chat =
-                is_home && has_text || matches!(self.page, Page::Conversation | Page::History);
-            let _ = ShowWindow(self.controls[2], if chat { SW_SHOW } else { SW_HIDE });
-            let suggestions = is_home && !has_text && self.mention_rows.is_empty();
-            for control in self.home[3..].iter().copied() {
-                let _ = ShowWindow(control, if suggestions { SW_SHOWNA } else { SW_HIDE });
-            }
         }
     }
 
@@ -2503,9 +2563,9 @@ impl Panel {
             let height = client.bottom * 96 / scale as i32;
             let compact = height < COMPACT_CLIENT_HEIGHT;
             let home = self.page == Page::Home;
-            let home_inset = if home && !compact { 24 } else { 0 };
+
             let tools_inset = if compact { 0 } else { TOOLS_TOP_INSET };
-            let bottom = height - NAV_RESERVE - home_inset;
+            let bottom = height - NAV_RESERVE;
             let shell_left = 24;
             let left = if self.tools_section() {
                 tools_body_left(right)
@@ -2632,21 +2692,16 @@ impl Panel {
             }
             let conversation = self.page == Page::Conversation;
             let chat_sidebar = conversation || self.page == Page::History;
-            let column = (right * 28 / 100).clamp(218, 440);
             let chat_left = if chat_sidebar {
                 left + (right * 23 / 100).clamp(165, 300) + 14
             } else {
                 left
             };
-            let chat_right = if home {
-                right_edge - column - 20
-            } else {
-                right_edge
-            };
+            let chat_right = right_edge;
             let chat_width = chat_right - chat_left;
             let composer_bottom = bottom - if conversation { 39 } else { 12 };
             let extra = self.composer_extra;
-            let composer_height = if home { 92 } else { 87 } + extra;
+            let composer_height = 87 + extra;
             let composer = composer_bottom - composer_height;
             let session_bottom = composer - 14;
             let history = self.page == Page::History;
@@ -2657,26 +2712,11 @@ impl Panel {
             } else {
                 97
             };
-            let log_top = if home {
-                if compact {
-                    105
-                } else {
-                    145
-                }
-            } else {
-                pick_top
-            };
+            let log_top = pick_top;
             let list_top = pick_top + if conversation { 100 } else { 55 };
-            let editor_top = log_top
-                + if home {
-                    20
-                } else if conversation {
-                    46
-                } else {
-                    10
-                };
+            let editor_top = log_top + if conversation { 46 } else { 10 };
             let editor_bottom = session_bottom - 7;
-            let composer_inset = if home { 22 } else { 12 };
+            let composer_inset = 12;
             let composer_left = chat_left + composer_inset;
             let composer_right = chat_right - composer_inset;
             let composer_width = composer_right - composer_left;
@@ -2694,53 +2734,58 @@ impl Panel {
                     if conversation { 43 } else { 36 },
                 ),
                 (
-                    chat_left + if home { 24 } else { 14 },
+                    chat_left + 14,
                     editor_top,
-                    chat_width - if home { 48 } else { 28 },
+                    chat_width - 28,
                     editor_bottom - editor_top,
                 ),
                 (
                     composer_left + 15,
-                    composer + if home { 12 } else { 9 },
+                    composer + 9,
                     composer_width - 29,
                     37 + extra,
                 ),
+                (composer_right - 63, composer + 45 + extra, 49, 33),
                 (
-                    composer_right - 63,
-                    composer + if home { 46 } else { 45 } + extra,
-                    49,
-                    if home { 36 } else { 33 },
-                ),
-                (
-                    composer_left + if home { 171 } else { 153 },
+                    composer_left + 153,
                     composer + 57 + extra,
-                    (composer_width - if home { 243 } else { 224 }).max(0),
+                    (composer_width - 224).max(0),
                     17,
                 ),
                 (
                     chat_left + 25,
                     session_bottom - 40,
-                    if home || conversation { 136 } else { 36 },
-                    if home || conversation { 33 } else { 29 },
+                    if conversation { 136 } else { 36 },
+                    if conversation { 33 } else { 29 },
                 ),
             ];
             for (i, control) in self.compose_tools.iter().enumerate() {
                 place(
                     *control,
-                    composer_left + 12 + if home { 39 } else { 34 } * i as i32,
+                    composer_left + 12 + 34 * i as i32,
                     composer + 48 + extra,
-                    if home { 33 } else { 29 },
-                    if home { 33 } else { 29 },
+                    29,
+                    29,
                 );
             }
             for (handle, (x, y, w, h)) in self.controls.into_iter().zip(chat_positions) {
                 place(handle, x, y, w, h);
             }
             let title_left = header_left(right, home);
-            let header_top = if home && !compact { 43 } else { 23 };
-            let notice_size = if home { 44 } else { 36 };
+            let header_top = 23;
+            let notice_size = 36;
             let status_width = if home && right >= 920 { 156 } else { 144 };
-            let status_right = right_edge - notice_size - 12;
+            let notice_right = right_edge - if home { notice_size + 10 } else { 0 };
+            let profile = GetDlgItem(window, HEADER_PROFILE as i32);
+            let _ = ShowWindow(profile, if home { SW_SHOWNA } else { SW_HIDE });
+            place(
+                profile,
+                right_edge - notice_size,
+                header_top + 6,
+                notice_size,
+                notice_size,
+            );
+            let status_right = notice_right - notice_size - 12;
             place(
                 self.sidebar[1],
                 title_left,
@@ -2750,7 +2795,7 @@ impl Panel {
             );
             place(
                 GetDlgItem(window, HEADER_NOTICE as i32),
-                right_edge - notice_size,
+                notice_right - notice_size,
                 header_top + 6,
                 notice_size,
                 notice_size,
@@ -2790,27 +2835,11 @@ impl Panel {
                     SW_HIDE
                 },
             );
-            let subtitle_bottom_of_header = home && right < 920;
             place(
                 self.home[0],
                 title_left,
-                header_top
-                    + if subtitle_bottom_of_header {
-                        if compact {
-                            48
-                        } else {
-                            58
-                        }
-                    } else {
-                        44
-                    },
-                right_edge
-                    - title_left
-                    - if home && !subtitle_bottom_of_header {
-                        notice_size + status_width + 24
-                    } else {
-                        8
-                    },
+                header_top + 44,
+                right_edge - title_left - 8,
                 if matches!(self.page, Page::Help | Page::News) {
                     126
                 } else {
@@ -2820,23 +2849,24 @@ impl Panel {
             place(
                 self.home[1],
                 status_right - status_width,
-                header_top + if home { 9 } else { 8 },
+                header_top + 8,
                 status_width,
-                if home { 38 } else { 32 },
+                32,
             );
-            let music_top = if home { log_top - 2 } else { bottom - 62 };
+            let gap = 14;
+            let top = if compact { 84 } else { 100 };
             let music_height = if home {
-                let preferred = (composer_bottom - music_top) * 43 / 100;
-                if compact {
-                    preferred.clamp(136, 158)
-                } else {
-                    preferred.clamp(174, 285)
-                }
+                ((bottom - top - gap) * 45 / 100).max(136)
             } else {
                 56
             };
-            let music_width = if home { column } else { width.min(426) };
-            let music_left = right_edge - music_width;
+            let music_top = bottom - music_height;
+            let music_width = if home {
+                (width - gap) * 56 / 100
+            } else {
+                width.min(426)
+            };
+            let music_left = if home { left } else { right_edge - music_width };
             let narrow_metadata = music_width < 280;
             let title_font = crate::typography::at(
                 window,
@@ -2871,7 +2901,7 @@ impl Panel {
             self.music_bounds = RECT {
                 left: px(music_left),
                 top: px(music_top),
-                right: px(right_edge),
+                right: px(music_left + music_width),
                 bottom: px(music_top + music_height),
             };
             let date_positions = if self.date_pickers {
@@ -2885,25 +2915,6 @@ impl Panel {
             if self.date_pickers {
                 place(self.date_controls[5], left, 108, 21, 21);
                 place(self.date_controls[6], left + 169, 108, 28, 21);
-            }
-            let content_center = (log_top + session_bottom) / 2;
-            place(
-                self.home[2],
-                chat_left + 14,
-                content_center - 42,
-                chat_width - 28,
-                32,
-            );
-            let mid = chat_left + chat_width / 2;
-            let suggestion = ((chat_width - 32) / 3).clamp(1, 146);
-            for n in 0..3 {
-                place(
-                    self.home[3 + n],
-                    mid - (suggestion * 3 + 16) / 2 + n as i32 * (suggestion + 8),
-                    content_center + 3,
-                    suggestion,
-                    29,
-                );
             }
             self.bounds[0] = RECT {
                 left: px(chat_left),
@@ -2924,8 +2935,61 @@ impl Panel {
                 LPARAM(px(if conversation { 46 } else { 38 }) as isize),
             );
             if home {
-                let y = music_top + music_height + 14;
-                let actions_y = composer_bottom - if compact { 42 } else { 56 };
+                let hero_right = left + (width - gap) * 2 / 3;
+                let hero_bottom = music_top - gap;
+                let activity_left = left + music_width + gap;
+                let column = right_edge - activity_left;
+                self.bounds[0] = RECT {
+                    left: px(left),
+                    top: px(top),
+                    right: px(hero_right),
+                    bottom: px(hero_bottom),
+                };
+                self.bounds[1] = RECT {
+                    left: px(activity_left),
+                    top: px(music_top),
+                    right: px(right_edge),
+                    bottom: px(bottom),
+                };
+                let inset = (width / 36).clamp(18, 40);
+                let button = ((hero_right - left - 2 * inset - 10) / 2)
+                    .min((width * 16 / 100).clamp(152, 230));
+                let button_height = (height / 18).clamp(34, 52);
+                for index in 0..2 {
+                    place(
+                        self.home[2 + index],
+                        left + inset + index as i32 * (button + 10),
+                        hero_bottom - inset - button_height,
+                        button,
+                        button_height,
+                    );
+                }
+                place(self.home[4], right_edge - 133, music_top + 12, 118, 32);
+                place(
+                    self.home[5],
+                    hero_right + gap + 14,
+                    hero_bottom - 48,
+                    right_edge - hero_right - gap - 28,
+                    34,
+                );
+                let _ = ShowWindow(
+                    self.home[4],
+                    if self.dictation_open {
+                        SW_HIDE
+                    } else {
+                        SW_SHOWNA
+                    },
+                );
+                let _ = SetWindowTextW(
+                    self.home[5],
+                    if self.dictation_open {
+                        w!("К активности")
+                    } else {
+                        w!("Диктовка")
+                    },
+                );
+                let y = music_top;
+                let actions_y = bottom - if compact { 42 } else { 56 };
                 let action_width = ((column - 48) / 3).max(1);
                 let available = (actions_y - y - 41).max(30);
                 let meter_height = if compact {
@@ -2978,16 +3042,17 @@ impl Panel {
                 ] {
                     place(
                         self.dictation_controls[i],
-                        music_left + offset,
+                        activity_left + offset,
                         row_y,
                         row_w,
                         row_h,
                     );
                     let empty = self.dictation_text.trim().is_empty();
-                    let show = match i {
-                        2 | 3 => !empty && transcript_height >= if compact { 18 } else { 23 },
-                        _ => true,
-                    };
+                    let show = self.dictation_open
+                        && match i {
+                            2 | 3 => !empty && transcript_height >= if compact { 18 } else { 23 },
+                            _ => true,
+                        };
                     let _ = ShowWindow(
                         self.dictation_controls[i],
                         if show { SW_SHOWNA } else { SW_HIDE },
@@ -3176,16 +3241,7 @@ impl Panel {
             let r = self.rail.frame;
             let _ = RoundRect(dc, r.left, r.top, r.right, r.bottom, px(64.), px(64.));
             paint_nav_pill(dc, self.rail.pill, px(50.));
-            if self.page == Page::Home && compact {
-                let saved = SaveDC(dc);
-                if saved != 0 {
-                    let _ = OffsetViewportOrgEx(dc, 0, -px(24.), None);
-                    paint_brand(window, dc, scale, true);
-                    let _ = RestoreDC(dc, saved);
-                }
-            } else {
-                paint_brand(window, dc, scale, self.page == Page::Home);
-            }
+            paint_brand(window, dc, scale, self.page == Page::Home);
             if self.page == Page::Palette {
                 crate::ui_theme::card_surface(
                     dc,
@@ -3208,12 +3264,11 @@ impl Panel {
                     FG,
                 );
             }
-            if matches!(self.page, Page::Home | Page::Conversation | Page::History) {
-                let home = self.page == Page::Home;
+            if matches!(self.page, Page::Conversation | Page::History) {
                 crate::ui_theme::card_surface(
                     dc,
                     self.chat_surface(px(11.)),
-                    px(if home || self.page == Page::Conversation {
+                    px(if self.page == Page::Conversation {
                         50.
                     } else {
                         26.
@@ -3232,7 +3287,7 @@ impl Panel {
                 crate::ui_theme::card_surface(
                     dc,
                     self.bounds[1],
-                    px(if home || self.page == Page::Conversation {
+                    px(if self.page == Page::Conversation {
                         43.
                     } else {
                         29.
@@ -3305,7 +3360,7 @@ impl Panel {
                 let _ = SetBkMode(dc, TRANSPARENT);
                 let _ = SetTextColor(dc, FG);
                 for (caption, left) in [
-                    ("Телеметрия", px(42.)),
+                    ("Статус и ресурсы", px(42.)),
                     ("Игровые подсказки", split + px(26.)),
                 ] {
                     let mut title = RECT {
@@ -3453,17 +3508,8 @@ impl Panel {
                     messages::draw_history_heading(window, dc, card.top);
                 }
             }
-            if self.page == Page::Home && client.right >= px(690.) {
-                crate::ui_theme::card_surface(
-                    dc,
-                    RECT {
-                        top: self.music_bounds.bottom + px(14.),
-                        bottom: self.bounds[1].bottom,
-                        ..self.music_bounds
-                    },
-                    px(47.),
-                    true,
-                );
+            if self.page == Page::Home {
+                self.draw_dashboard(window, dc, scale);
             }
             if self.page == Page::Home
                 && (client.right >= px(690.) || self.music_layout.sample(Instant::now()) >= 0.97)
@@ -3473,7 +3519,8 @@ impl Panel {
                 let r = self.music_bounds;
                 crate::ui_theme::card_surface(dc, r, px(47.), true);
                 if self.music.is_none() {
-                    let font = crate::typography::at(window, lex_capsule::typography::Role::Button);
+                    let font =
+                        crate::typography::at(window, lex_capsule::typography::Role::Heading);
                     let old = SelectObject(dc, font);
                     let _ = SetBkMode(dc, TRANSPARENT);
                     let mut area = RECT {
@@ -3492,6 +3539,10 @@ impl Panel {
                             &mut area,
                             DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
                         );
+                        let _ = SelectObject(
+                            dc,
+                            crate::typography::at(window, lex_capsule::typography::Role::Body),
+                        );
                         area.top += px(29.);
                     }
                     let _ = SelectObject(dc, old);
@@ -3507,6 +3558,16 @@ impl Panel {
     }
 
     fn refresh(&mut self) {
+        let developer = self.view.developer_tab();
+        if self.rail.developer != developer {
+            self.rail.developer = developer;
+            let window = unsafe { GetParent(self.controls[2]) };
+            self.rail.frame = RECT::default();
+            self.rail.layout(window, self.active_sidebar_id(), true);
+            unsafe {
+                let _ = InvalidateRect(window, None, true);
+            }
+        }
         let Ok(view) = self.view.0.lock() else { return };
         let reading = view.busy && !view.spoken.is_empty();
         let label = self.controls[5];
@@ -3562,6 +3623,11 @@ impl Panel {
                     }
                 })
                 .collect();
+            if self.page == Page::Home
+                && (self.chat_dates != view.dates || self.titles != view.titles)
+            {
+                let _ = InvalidateRect(GetParent(self.controls[0]), Some(&self.bounds[1]), false);
+            }
             if self.chat_dates != view.dates {
                 self.chat_dates.clone_from(&view.dates);
                 let _ = InvalidateRect(self.controls[0], None, false);
@@ -3595,10 +3661,11 @@ impl Panel {
                 WPARAM(row.unwrap_or(usize::MAX)),
                 LPARAM(0),
             );
-            let transcript = if view.draft.is_empty() {
+            let draft = view.displayed_draft();
+            let transcript = if draft.is_empty() {
                 std::borrow::Cow::Borrowed(view.transcript.as_str())
             } else {
-                std::borrow::Cow::Owned(format!("{}\r\n\r\nLEX\r\n{}", view.transcript, view.draft))
+                std::borrow::Cow::Owned(format!("{}\r\n\r\nLEX\r\n{}", view.transcript, draft))
             };
             if self.transcript != transcript.as_ref()
                 || self.transcript_styles != view.transcript_styles
@@ -3660,7 +3727,7 @@ impl Panel {
                             set_transcript_style(editor, true, if lex { FG } else { MUTED }, true);
                         }
                     }
-                    if !view.draft.is_empty() {
+                    if !draft.is_empty() {
                         let at = caption_units(&view.transcript) + 2;
                         if at >= text_start {
                             set_message_indent(editor, at, caption_units(&transcript), true);
@@ -3707,7 +3774,7 @@ impl Panel {
                     messages::update(
                         editor,
                         &view.speaker_marks,
-                        (!view.draft.is_empty()).then(|| caption_units(&view.transcript) + 2),
+                        (!draft.is_empty()).then(|| caption_units(&view.transcript) + 2),
                         end,
                     );
                     let window = GetParent(editor);
@@ -3837,7 +3904,7 @@ impl Panel {
     }
 
     fn refresh_mention(&mut self, window: HWND) {
-        if !matches!(self.page, Page::Home | Page::Conversation | Page::History) {
+        if !matches!(self.page, Page::Conversation | Page::History) {
             return;
         }
         let mut input = [0u16; 1201];
@@ -3905,7 +3972,7 @@ impl Panel {
             }
             SendMessageW(self.mention, LB_SETCURSEL, WPARAM(0), LPARAM(0));
             SendMessageW(self.mention, WM_SETREDRAW, WPARAM(1), LPARAM(0));
-            self.update_empty_log();
+
             let _ = ShowWindow(self.mention, SW_SHOWNA);
             let _ = InvalidateRect(self.mention, None, false);
             let height = 7. + self.mention_rows.len() as f32 * 23.;
@@ -3927,7 +3994,7 @@ impl Panel {
         self.mention_height.advance(0., true);
         unsafe {
             let _ = ShowWindow(self.mention, SW_HIDE);
-            self.update_empty_log();
+
             let _ = KillTimer(window, MENTION_TIMER);
         }
     }
@@ -4207,6 +4274,19 @@ impl Panel {
             (_, _, Some(false)) => HomeStatus::TextOnly,
             _ => HomeStatus::Starting,
         };
+        let indicators = (
+            sections.dictation_available,
+            sections.tts_enabled,
+            sections.model,
+        );
+        if self.indicators != indicators || self.home_status != status {
+            self.indicators = indicators;
+            if self.page == Page::Home {
+                unsafe {
+                    let _ = InvalidateRect(window, None, false);
+                }
+            }
+        }
         if self.home_status == status {
             return;
         }
@@ -4239,6 +4319,12 @@ impl Panel {
         let Ok(sections) = self.view.1.lock() else {
             return;
         };
+        if sections.dictation_active && !self.dictation_active && !self.dictation_open {
+            self.dictation_open = true;
+            drop(sections);
+            self.resize(unsafe { GetParent(self.home[5]) });
+            return;
+        }
         let state = match (sections.dictation_available, sections.dictation_active) {
             (Some(false), _) => "Микрофон неактивен",
             (_, true) if sections.dictation_paused => "Пауза",
@@ -4302,8 +4388,9 @@ impl Panel {
             }
             let mut transcript = RECT::default();
             let _ = GetClientRect(self.dictation_controls[2], &mut transcript);
-            let show_transcript =
-                copy && transcript.bottom >= (23 * crate::ui_theme::window_dpi(parent) as i32 / 96);
+            let show_transcript = self.dictation_open
+                && copy
+                && transcript.bottom >= (23 * crate::ui_theme::window_dpi(parent) as i32 / 96);
             for control in [self.dictation_controls[2], self.dictation_controls[3]] {
                 let show = show_transcript;
                 if IsWindowVisible(control).as_bool() != show {
@@ -4504,6 +4591,12 @@ impl Panel {
             }
         }
         match (param & 0xffff, param >> 16) {
+            (HEADER_PROFILE, 0) => {
+                unsafe {
+                    let _ = PostMessageW(self.owner, WM_COMMAND, WPARAM(SETTINGS), LPARAM(0));
+                }
+                return;
+            }
             (HEADER_NOTICE, 0) => return self.set_page(window, Page::Notices),
             (GAME_DETAILS, 0) if self.page == Page::Gaming => {
                 self.game_details_open = !self.game_details_open;
@@ -4609,11 +4702,11 @@ impl Panel {
         }
         if param >> 16 == 0 {
             match param & 0xffff {
-                HOME | QUICK_DICTATION | CONVERSATION | HISTORY | NEWS | HELP | ORGANIZER
-                | TOOLS | GAMING => {
+                HOME | ALL_HISTORY | CONVERSATION | HISTORY | NEWS | HELP | ORGANIZER | TOOLS
+                | GAMING => {
                     let page = match param & 0xffff {
                         HOME => Page::Home,
-                        QUICK_DICTATION => Page::Home,
+                        ALL_HISTORY => Page::History,
                         CONVERSATION => Page::Conversation,
                         HISTORY => Page::History,
                         NEWS => Page::News,
@@ -4623,20 +4716,34 @@ impl Panel {
                         _ => Page::Help,
                     };
                     self.set_page(window, page);
+                    if page == Page::Conversation {
+                        unsafe {
+                            let _ = SetFocus(self.controls[3]);
+                        }
+                    }
                     return;
                 }
-                SCREEN | TELEGRAM => {
-                    self.set_page(window, Page::Home);
-                    let sample = match param & 0xffff {
-                        SCREEN => w!("Что на экране?"),
-                        TELEGRAM => w!("Открой Telegram"),
-
-                        _ => unreachable!(),
-                    };
+                WORK_MODES => {
                     unsafe {
-                        let _ = SetWindowTextW(self.controls[3], sample);
-                        self.sync_send_button();
-                        let _ = SetFocus(self.controls[3]);
+                        let _ = PostMessageW(
+                            self.owner,
+                            crate::tray::SETTINGS_OPTIONS,
+                            WPARAM(0),
+                            LPARAM(self.home[3].0),
+                        );
+                    }
+                    return;
+                }
+                OPEN_DICTATION => {
+                    self.dictation_open = true;
+                    self.set_page(window, Page::Home);
+                    return;
+                }
+                QUICK_DICTATION => {
+                    self.dictation_open = !self.dictation_open;
+                    self.resize(window);
+                    unsafe {
+                        let _ = InvalidateRect(window, None, true);
                     }
                     return;
                 }
@@ -4699,7 +4806,7 @@ impl Panel {
                     let _ = self.sender.send(Command::CancelPower);
                     return;
                 }
-                id if NAV.contains(&id) => {
+                id if NAV.contains(&id) || id == CAPSULE_OPTIONS => {
                     let _ = unsafe { PostMessageW(self.owner, WM_COMMAND, WPARAM(id), LPARAM(0)) };
                     return;
                 }
@@ -4937,6 +5044,11 @@ pub(crate) fn navigation_key(window: HWND, message: &MSG) -> bool {
                         | MUSIC_SHUFFLE
                         | MUSIC_REPEAT
                         | HEADER_NOTICE
+                        | HEADER_PROFILE
+                        | ALL_HISTORY
+                        | QUICK_DICTATION
+                        | CAPSULE_OPTIONS
+                        | WORK_MODES
                         | GAME_DETAILS
                 )
             {
@@ -4953,7 +5065,7 @@ pub(crate) fn navigation_key(window: HWND, message: &MSG) -> bool {
 pub(crate) fn section_command(section: Section) -> usize {
     match section {
         Section::Home => HOME,
-        Section::Dictation => HOME,
+        Section::Dictation => OPEN_DICTATION,
         Section::Conversation => CONVERSATION,
         Section::History => HISTORY,
         Section::News => NEWS,
@@ -5034,7 +5146,12 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, w: WPARAM, l: LPAR
                 } else {
                     panel.page.navigation_id(panel.section_id)
                 };
-                if actual != w.0
+                let expected = if w.0 == OPEN_DICTATION && panel.dictation_open {
+                    HOME
+                } else {
+                    w.0
+                };
+                if actual != expected
                     || (panel.page == Page::Section
                         && (!IsWindow(panel.child).as_bool()
                             || !IsWindowVisible(panel.child).as_bool()))
@@ -5119,12 +5236,7 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, w: WPARAM, l: LPAR
                     {
                         let font = if state.sidebar[..2].contains(&child) {
                             brand::title_font(window)
-                        } else if child == state.controls[3] && state.page == Page::Home {
-                            lex_capsule::typography::font(
-                                lex_capsule::typography::Role::Body,
-                                crate::ui_theme::window_dpi(window).max(96) * 8 / 7,
-                            )
-                        } else if child == state.home[2] || child == state.music_controls[0] {
+                        } else if child == state.music_controls[0] {
                             crate::typography::at(window, lex_capsule::typography::Role::Heading)
                         } else {
                             crate::typography::control(child)
@@ -5304,7 +5416,7 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, w: WPARAM, l: LPAR
             WM_TIMER => unsafe {
                 (*panel).refresh();
                 (*panel).refresh_palette();
-                (*panel).update_empty_log();
+
                 (*panel).refresh_updates();
                 (*panel).refresh_home_status(window);
                 (*panel).refresh_details();
@@ -5333,15 +5445,10 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, w: WPARAM, l: LPAR
                             .contains(&control)
                     {
                         let dc = HDC(w.0 as isize);
-                        let scale = crate::ui_theme::window_dpi(window).max(96) as f32 / 96.;
                         let bounds = if music_label {
                             state.music_bounds
                         } else {
-                            RECT {
-                                top: state.music_bounds.bottom + (14. * scale).round() as i32,
-                                bottom: state.bounds[1].bottom,
-                                ..state.music_bounds
-                            }
+                            state.bounds[1]
                         };
                         paint_card_under_control(window, control, dc, bounds, true);
                         let _ = SetBkMode(dc, TRANSPARENT);
@@ -5358,7 +5465,7 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, w: WPARAM, l: LPAR
                         return LRESULT(GetStockObject(NULL_BRUSH).0);
                     }
                 }
-                if matches!(state.page, Page::Home | Page::Conversation | Page::History)
+                if matches!(state.page, Page::Conversation | Page::History)
                     && [state.controls[3], state.controls[5]].contains(&control)
                 {
                     let dc = HDC(w.0 as isize);
@@ -5459,7 +5566,7 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, w: WPARAM, l: LPAR
                     )
                 {
                     draw_tools_action(item, font);
-                } else if let Some(index) = BOTTOM_NAV_IDS
+                } else if let Some(index) = tabs(state.rail.developer)
                     .iter()
                     .position(|&id| id == item.CtlID as usize)
                 {
@@ -5489,11 +5596,7 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, w: WPARAM, l: LPAR
                         card,
                         id != COPY_REPLY,
                     );
-                    messages::draw_chat_action(
-                        item,
-                        state.page == Page::Home,
-                        state.copy_feedback.amount(),
-                    );
+                    messages::draw_chat_action(item, state.copy_feedback.amount());
                 } else {
                     draw_button(
                         item,
@@ -5983,16 +6086,10 @@ fn set_message_indent(editor: HWND, start: i32, end: i32, assistant: bool) {
     let design_dpi = crate::ui_theme::window_dpi(editor).max(96) as i32;
     let scale = |dip| dip * design_dpi / 96;
     let twips = |pixels| pixels * 1440 / actual_dpi;
-    let gutter = scale(46);
-    let full_conversation =
-        unsafe { IsWindowVisible(GetDlgItem(GetParent(editor), PICK as i32)).as_bool() };
-    let start_indent = match (full_conversation, assistant) {
-        (true, true) => scale(83),
-        (true, false) => {
-            messages::conversation_user_indent(editor, start, end, client.right, design_dpi)
-        }
-        (false, true) => scale(59),
-        (false, false) => gutter + client.right * 13 / 100,
+    let start_indent = if assistant {
+        scale(83)
+    } else {
+        messages::conversation_user_indent(editor, start, end, client.right, design_dpi)
     };
     let layout = PARAFORMAT {
         cbSize: std::mem::size_of::<PARAFORMAT>() as u32,
@@ -6165,7 +6262,7 @@ fn draw_bottom_tab(
     unsafe {
         let dpi = crate::ui_theme::window_dpi(window).max(96) as i32;
         let px = |logical: i32| (logical * dpi + 48) / 96;
-        let id = BOTTOM_NAV_IDS[index];
+        let id = tabs(nav.developer)[index];
         let pressed = item.itemState.0 & ODS_SELECTED.0 != 0;
         let visual = button_motion::visual(item.hwndItem, pressed, false);
         let fill = CreateSolidBrush(FIELD);
@@ -6191,12 +6288,7 @@ fn draw_bottom_tab(
         paint_nav_pill(item.hDC, pill, px(50));
         let selected = nav.selected == index;
         let mut icon = item.rcItem;
-        let compact = nav.frame.right - nav.frame.left < px(930);
-        if compact {
-            icon.bottom = icon.top + px(29);
-        } else {
-            icon.right = icon.left + px(35);
-        }
+        icon.bottom = icon.top + px(29);
         let icon_scale = if selected {
             1.11 * nav.pop.value.clamp(0.71, 1.17)
         } else {
@@ -6215,12 +6307,7 @@ fn draw_bottom_tab(
         );
         {
             let mut rect = item.rcItem;
-            if compact {
-                rect.top = icon.bottom - px(2);
-            } else {
-                rect.left = icon.right;
-                rect.right -= px(3);
-            }
+            rect.top = icon.bottom - px(2);
             let prior = SelectObject(item.hDC, font);
             let _ = SetBkMode(item.hDC, TRANSPARENT);
             let _ = SetTextColor(item.hDC, if selected { FG } else { COLORREF(0xcccccc) });
@@ -6230,11 +6317,7 @@ fn draw_bottom_tab(
                 item.hDC,
                 &mut label[..len],
                 &mut rect,
-                DT_SINGLELINE
-                    | DT_VCENTER
-                    | DT_END_ELLIPSIS
-                    | DT_NOPREFIX
-                    | if compact { DT_CENTER } else { DT_LEFT },
+                DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX | DT_CENTER,
             );
             let _ = SelectObject(item.hDC, prior);
         }
@@ -6299,13 +6382,23 @@ fn draw_gaming_status(window: HWND, item: &DRAWITEMSTRUCT) {
                 );
             }
             if !metric.is_empty() {
-                label.top += px(if session { 16 } else { 18 });
+                let compact = area.bottom - area.top < px(52);
+                label.top += px(if compact {
+                    13
+                } else if session {
+                    16
+                } else {
+                    18
+                });
+                label.bottom = area.bottom - px(2);
                 let _ = SelectObject(
                     dc,
                     crate::typography::at(
                         window,
                         if session {
                             Role::Caption
+                        } else if compact {
+                            Role::Emphasis
                         } else {
                             Role::Heading
                         },
@@ -6375,7 +6468,7 @@ fn draw_tools_action(item: &DRAWITEMSTRUCT, font: HFONT) {
                 "Источники и документы",
             ),
         };
-        let caption = if area.right - area.left < px(121) {
+        let caption = if area.right - area.left < px(158) {
             compact
         } else {
             caption
@@ -6401,7 +6494,7 @@ fn draw_tools_action(item: &DRAWITEMSTRUCT, font: HFONT) {
             item.hDC,
             &mut text,
             &mut label,
-            DT_WORDBREAK | DT_END_ELLIPSIS | DT_NOPREFIX,
+            DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
         );
         if area.right - area.left >= px(133) && area.bottom - area.top >= px(77) {
             let _ = SelectObject(
@@ -6460,6 +6553,7 @@ fn draw_button(item: &DRAWITEMSTRUCT, font: HFONT, goo: bool, tool_selected: boo
             visual.press,
         );
         let parent_fill = match id {
+            HEADER_NOTICE | HEADER_PROFILE => BG,
             _ if rail || goo || id == GOO_TOGGLE => BG,
             CHECK_UPDATE | APPLY_UPDATE | DOCUMENTS | 107 | CUSTOM_COMMANDS | CLIPBOARD => BG,
             _ => FIELD,
@@ -6489,12 +6583,16 @@ fn draw_button(item: &DRAWITEMSTRUCT, font: HFONT, goo: bool, tool_selected: boo
             area.top,
             area.right,
             area.bottom,
-            px(if rail || goo || id == GOO_TOGGLE {
+            px(if matches!(id, HEADER_NOTICE | HEADER_PROFILE) {
+                36
+            } else if rail || goo || id == GOO_TOGGLE {
                 28
             } else {
                 ROW_RADIUS
             }),
-            px(if rail || goo || id == GOO_TOGGLE {
+            px(if matches!(id, HEADER_NOTICE | HEADER_PROFILE) {
+                36
+            } else if rail || goo || id == GOO_TOGGLE {
                 28
             } else {
                 ROW_RADIUS
@@ -6590,7 +6688,7 @@ fn draw_button(item: &DRAWITEMSTRUCT, font: HFONT, goo: bool, tool_selected: boo
             }),
             _ => (length, text),
         };
-        if id == HEADER_NOTICE {
+        if matches!(id, HEADER_NOTICE | HEADER_PROFILE) {
             draw_sidebar_icon(
                 item.hDC,
                 id,

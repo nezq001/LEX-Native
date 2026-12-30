@@ -399,6 +399,18 @@ fn capture_pixels(
 }
 
 #[cfg(test)]
+pub(crate) fn capture_qa_client(window: HWND) -> Frame {
+    let mut r = RECT::default();
+    unsafe { GetClientRect(window, &mut r) }.unwrap();
+    capture_pixels((r.right, r.bottom), |_, memory| unsafe {
+        PrintWindow(window, memory, 1)
+            .ok()
+            .map_err(io::Error::other)
+    })
+    .unwrap()
+}
+
+#[cfg(test)]
 pub(crate) fn capture_qa_strip(x: i32, y: i32, width: i32, height: i32) -> Frame {
     capture_pixels((width, height), |screen, memory| unsafe {
         BitBlt(memory, 0, 0, width, height, screen, x, y, SRCCOPY).map_err(io::Error::other)

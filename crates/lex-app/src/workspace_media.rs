@@ -131,14 +131,6 @@ pub(super) unsafe fn draw_track(
     }
 }
 
-fn dictation_bounds(state: &Panel, dpi: f32) -> RECT {
-    RECT {
-        top: state.music_bounds.bottom + (14. * dpi).round() as i32,
-        bottom: state.bounds[1].bottom,
-        ..state.music_bounds
-    }
-}
-
 pub(super) fn draw(window: HWND, item: &DRAWITEMSTRUCT, state: &Panel) -> bool {
     let id = item.CtlID as usize;
     let music = matches!(
@@ -172,7 +164,7 @@ pub(super) fn draw(window: HWND, item: &DRAWITEMSTRUCT, state: &Panel) -> bool {
     let bounds = if music {
         state.music_bounds
     } else {
-        dictation_bounds(state, dpi)
+        state.bounds[1]
     };
     paint_card_under_control(window, item.hwndItem, dc, bounds, true);
     unsafe {
@@ -489,7 +481,7 @@ unsafe fn transport_glyph(dc: HDC, rect: RECT, dpi: f32, color: COLORREF, next: 
     }
 }
 
-unsafe fn draw_text(
+pub(super) unsafe fn draw_text(
     window: HWND,
     dc: HDC,
     mut bounds: RECT,
@@ -498,6 +490,9 @@ unsafe fn draw_text(
     color: COLORREF,
     alignment: DRAW_TEXT_FORMAT,
 ) {
+    if caption.is_empty() || bounds.left >= bounds.right || bounds.top >= bounds.bottom {
+        return;
+    }
     unsafe {
         let font = SelectObject(dc, crate::typography::at(window, role));
         let _ = SetBkMode(dc, TRANSPARENT);

@@ -358,6 +358,7 @@ pub(crate) enum Command {
     Wake(bool),
     Mode(PerformanceMode),
     Tts(bool),
+    DeveloperTab(bool),
     Workspace(workspace::Input),
     CancelWorkspace,
     InputSettings(input_settings::Settings),
@@ -1045,9 +1046,13 @@ impl State {
                 SendMessageW(window, WM_COMMAND, WPARAM(command), LPARAM(0));
             }
         }
-        match unsafe {
-            SendMessageW(window, workspace::FOCUS_SECTION, WPARAM(command), LPARAM(0)).0
-        } {
+        let target = if command == HUB && !self.workspace_view.developer_tab() {
+            SETTINGS
+        } else {
+            command
+        };
+        match unsafe { SendMessageW(window, workspace::FOCUS_SECTION, WPARAM(target), LPARAM(0)).0 }
+        {
             1 => NavigationResult::Opened,
             2 => NavigationResult::FocusDenied,
             _ => NavigationResult::Unavailable,
@@ -1134,6 +1139,16 @@ impl State {
     }
 
     fn command(&self, hwnd: HWND, command: usize) {
+        let category = match command {
+            workspace::CAPSULE_OPTIONS => Some(input_settings::INTERFACE),
+            HUB if !self.workspace_view.developer_tab() => Some(input_settings::DEVELOPER),
+            _ => None,
+        };
+        let command = if category.is_some() {
+            SETTINGS
+        } else {
+            command
+        };
         match command {
             VISUALIZER => {
                 let enabled = !self.visualizer.get();
@@ -1163,8 +1178,13 @@ impl State {
                 self.tts.set(!self.tts.get());
                 let _ = self.send.send(Command::Tts(self.tts.get()));
             }
-            WORKSPACE => {
-                self.open_workspace(hwnd);
+            WORKSPACE | workspace::CONVERSATION => {
+                let window = self.open_workspace(hwnd);
+                if window.0 != 0 && command == workspace::CONVERSATION {
+                    unsafe {
+                        SendMessageW(window, WM_COMMAND, WPARAM(command), LPARAM(0));
+                    }
+                }
             }
             workspace::PALETTE => {
                 let foreground = unsafe { GetForegroundWindow() };
@@ -1256,6 +1276,11 @@ impl State {
                         self.answer_window.get()
                     }
                 };
+                if let Some(id) = category {
+                    unsafe {
+                        SendMessageW(child, WM_COMMAND, WPARAM(id), LPARAM(0));
+                    }
+                }
                 let _ = unsafe {
                     SendMessageW(
                         window,
@@ -1442,7 +1467,7 @@ unsafe extern "system" fn window_proc(
             ];
             if let Ok(menu) = CreatePopupMenu() {
                 for (id, name) in [
-                    (WORKSPACE, w!("Написать команду")),
+                    (workspace::CONVERSATION, w!("Написать команду")),
                     (READ_SCREEN, w!("Прочитать экран")),
                     (ANSWER, w!("Последний ответ")),
                     (WEB, w!("Последний веб-ответ")),
@@ -1566,6 +1591,10 @@ unsafe extern "system" fn window_proc(
                 if let Some((id, _)) = (*state).palette_binding.take() {
                     let _ = UnregisterHotKey(hwnd, id);
                 }
+                let workspace = (*state).workspace_window.take();
+                if IsWindow(workspace).as_bool() {
+                    let _ = DestroyWindow(workspace);
+                }
                 let _ = Shell_NotifyIconW(NIM_DELETE, &(*state).icon_data(hwnd));
                 let _ = (*state).shutdown.send(true);
                 PostQuitMessage(0);
@@ -1586,7 +1615,7 @@ unsafe extern "system" fn window_proc(
     }
 }
 
-fn create_icon() -> io::Result<HICON> {
+pub(crate) fn create_icon() -> io::Result<HICON> {
     const SIDE: usize = 32;
     let mut xor = [0u8; SIDE * SIDE * 4];
     let mut and = [0u8; SIDE * SIDE / 8];
@@ -1811,7 +1840,7 @@ mod navigation_tests {
             NavigationResult::Opened
         ));
         assert_eq!(read_focus(), "Главная");
-        assert_eq!(caption(), "Привет, я LEX");
+        assert_eq!(caption(), "");
         assert!(unsafe { IsWindowVisible(GetDlgItem(window, 392)).as_bool() });
         // The focused button stays named after a live page switch.
         ui_flags = unsafe { SendMessageW(window, WM_QUERYUISTATE, WPARAM(0), LPARAM(0)) }.0;

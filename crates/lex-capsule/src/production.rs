@@ -36,7 +36,19 @@ const BODY_TOP: f32 = 10.;
 const CURTAIN_LINGER: Duration = Duration::from_millis(230);
 const CURTAIN_HOVER_DEPTH: f32 = 9.;
 const MAX_TEXT_CARD_HEIGHT: f32 = 65.;
-const MAX_ANSWER_HEIGHT: f32 = 242.;
+const MAX_ANSWER_HEIGHT: f32 = 180.;
+const ANSWER_LINGER: Duration = Duration::from_secs(12);
+
+fn answer_height(content: f32, speaking: bool) -> f32 {
+    content.clamp(
+        32.,
+        if speaking {
+            MAX_TEXT_CARD_HEIGHT
+        } else {
+            MAX_ANSWER_HEIGHT
+        },
+    )
+}
 const NOTICE_HEIGHT_WITH_GAP: f32 = 37.;
 const CANCEL_SIZE: f32 = 24.;
 const BLINK_TIME: Duration = Duration::from_millis(150);
@@ -500,6 +512,7 @@ impl ProductionScene {
     ) -> SceneResult<bool> {
         // Keep the small idle surface. Allocate the taller one once per long answer.
         let height = if self.capsule.get_answer_visible()
+            && self.state != VoiceState::Speaking
             && self.capsule.get_answer_content_height() > MAX_TEXT_CARD_HEIGHT
         {
             SIZE.1 + (MAX_ANSWER_HEIGHT - MAX_TEXT_CARD_HEIGHT) as u32
@@ -650,7 +663,8 @@ impl ProductionScene {
             self.capsule.set_answer_text(self.answer.as_str().into());
         }
         let content = self.capsule.get_answer_content_height();
-        let height = content.clamp(32., MAX_ANSWER_HEIGHT);
+        let speaking = self.state == VoiceState::Speaking;
+        let height = answer_height(content, speaking);
         self.answer_reveal.update(
             thinking,
             answer.then_some(height),
@@ -662,7 +676,7 @@ impl ProductionScene {
             .set_answer_width(self.answer_reveal.width.value.clamp(64., 356.));
         let viewport = self.answer_reveal.height.value.clamp(32., height);
         self.capsule.set_answer_height(viewport);
-        if answer && self.capsule.get_answer_scroll() + viewport > content {
+        if answer && (speaking || self.capsule.get_answer_scroll() + viewport > content) {
             self.capsule.set_answer_scroll((content - viewport).max(0.));
         }
         self.capsule.set_answer_opacity(if answer {
@@ -724,7 +738,8 @@ impl ProductionScene {
                 self.feedback.state_changed(state);
                 match state {
                     VoiceState::Idle if !self.answer.is_empty() => {
-                        self.answer_until = Some(now + Duration::from_secs(5));
+                        self.capsule.set_answer_scroll(0.);
+                        self.answer_until = Some(now + ANSWER_LINGER);
                     }
                     VoiceState::Idle | VoiceState::Speaking => {}
                     VoiceState::Thinking if state == self.state => {}
@@ -790,7 +805,7 @@ impl ProductionScene {
                     },
                 );
                 if state == VoiceState::Idle && !self.answer.is_empty() {
-                    self.answer_until = Some(now + Duration::from_secs(5));
+                    self.answer_until = Some(now + ANSWER_LINGER);
                 } else {
                     self.clear_answer();
                 }
@@ -1131,9 +1146,9 @@ impl ProductionScene {
             && (top..top + height).contains(&dy)
         {
             if self.answer_until.is_some() {
-                self.answer_until = Some(now + Duration::from_secs(5));
+                self.answer_until = Some(now + ANSWER_LINGER);
             }
-            if wheel != 0 {
+            if wheel != 0 && self.state != VoiceState::Speaking {
                 let max = (self.capsule.get_answer_content_height() - height).max(0.);
                 let scroll = self.capsule.get_answer_scroll() - wheel as f32 * 0.45;
                 self.capsule.set_answer_scroll(scroll.clamp(0., max));
@@ -1854,6 +1869,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn captions_stay_compact_until_the_answer_is_ready_to_read() {
+        assert_eq!(answer_height(50., true), 50.);
+        assert_eq!(answer_height(500., true), MAX_TEXT_CARD_HEIGHT);
+        assert_eq!(answer_height(500., false), MAX_ANSWER_HEIGHT);
+    }
+
+    #[test]
     #[ignore = "opens a real Windows capsule and sends wheel input to its own overlay"]
     fn windows_long_answer_scroll() {
         use windows::Win32::{
@@ -1869,6 +1891,13 @@ mod tests {
         scene.receive(Update::Answer(text.clone()));
         scene.update(Instant::now());
         scene.draw(Instant::now(), None).unwrap();
+        assert_eq!(scene.capsule.get_answer_height(), MAX_TEXT_CARD_HEIGHT);
+        assert!(scene.capsule.get_answer_scroll() > 0.);
+        scene.receive(Update::State(VoiceState::Idle));
+        scene.reduced = true;
+        scene.update(Instant::now());
+        scene.draw(Instant::now(), None).unwrap();
+        assert_eq!(scene.capsule.get_answer_scroll(), 0.);
         let height = scene.capsule.get_answer_height();
         assert_eq!(height, MAX_ANSWER_HEIGHT);
         assert_eq!(scene.capsule.get_answer_text().as_str(), text);

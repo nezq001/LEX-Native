@@ -288,7 +288,9 @@ impl Models {
                 self.execution.web().cancel().await;
             }
             if rejected || web {
-                chat.set_voice(self.user.general().tts_enabled);
+                if !self.workspace.busy() {
+                    chat.set_voice(self.user.general().tts_enabled);
+                }
                 chat.reply_outcome(
                     "Локальный ИИ недоступен: запрос не выполнен. Команды Windows работают. Для повторной загрузки Qwen выберите режим производительности в трее, затем повторите запрос.".into(),
                     VoiceState::Error,
@@ -437,7 +439,7 @@ impl Models {
                 self.actions.clear_command_context();
                 self.execution.scenarios().clear_command_context();
                 chat.set_visual_state(VoiceState::Idle)?;
-                chat.show_visual_result("Контекст команд очищен.");
+                chat.command_notice(VoiceState::Idle, "Контекст команд очищен.")?;
                 trace.event(json!({"event":"command_context_cleared"}))?;
                 return Ok(());
             }
@@ -450,7 +452,7 @@ impl Models {
                 trace.event(json!({"event":"repeat_read","available":recent.is_some()}))?;
                 let Some(phrase) = recent else {
                     chat.set_visual_state(VoiceState::Idle)?;
-                    chat.show_outcome(VoiceState::Error, "Нет недавней команды, которую можно безопасно повторить. Назовите действие.");
+                    chat.command_notice(VoiceState::Error, "Нет недавней команды, которую можно безопасно повторить. Назовите действие.")?;
                     return Ok(());
                 };
                 phrase.to_owned()
@@ -522,7 +524,7 @@ impl Models {
                 if self.navigation.open(section) {
                     self.navigation_pending += 1;
                 } else {
-                    chat.show_outcome(VoiceState::Error, "Окно Lex недоступно.");
+                    chat.command_notice(VoiceState::Error, "Окно Lex недоступно.")?;
                 }
             }
             Route::UnknownSection => {
@@ -564,7 +566,7 @@ impl Models {
                 }
                 Err(error) => {
                     chat.set_visual_state(VoiceState::Idle)?;
-                    chat.show_outcome(VoiceState::Error, &error.to_string());
+                    chat.command_notice(VoiceState::Error, &error.to_string())?;
                 }
             },
             Route::OpenFile(action) => match action {
@@ -591,7 +593,7 @@ impl Models {
                 }
                 Err(error) => {
                     chat.set_visual_state(VoiceState::Idle)?;
-                    chat.show_outcome(VoiceState::Error, &format!("Не получилось. {error}"))
+                    chat.command_notice(VoiceState::Error, &format!("Не получилось. {error}"))?
                 }
             },
             Route::System(action) => match action {
@@ -629,7 +631,7 @@ impl Models {
                     .and_then(|movement| self.execution.cursor.start(movement, Instant::now()))
                 {
                     Ok(()) => trace.event(json!({"event":"cursor_started"}))?,
-                    Err(error) => chat.show_outcome(VoiceState::Error, &error.to_string()),
+                    Err(error) => chat.command_notice(VoiceState::Error, &error.to_string())?,
                 }
             }
             Route::Screen(request) => {
@@ -827,7 +829,7 @@ impl Models {
                     )?;
                     if quiet {
                         chat.set_visual_state(VoiceState::Idle)?;
-                        chat.show_outcome(outcome, &report);
+                        chat.command_notice(outcome, &report)?;
                         if clarification {
                             tray.show_answer(report, false);
                         }
@@ -1580,9 +1582,16 @@ impl InputLoop {
                             models.execution.clear_request();
                             models.execution.cancel_background().await;
                             chat.interrupt(VoiceState::Idle).await?;
-                            chat.set_voice(models.user.general().tts_enabled);
                             chat.show_outcome(VoiceState::Cancelled, "Отменено");
+                            chat.set_voice(models.user.general().tts_enabled);
                             trace.event(json!({"event":"workspace_cancelled"}))?;
+                        }
+                    }
+                    Command::DeveloperTab(enabled) => {
+                        if let Err(error) = models.workspace.set_developer_tab(enabled) {
+                            models
+                                .feedback
+                                .set(format!("Не удалось сохранить настройку навигации: {error}"));
                         }
                     }
                     Command::Workspace(input) => {
@@ -1604,6 +1613,7 @@ impl InputLoop {
                                     models.cancel_workspace_work();
                                     models.execution.clear_request();
                                     models.execution.cancel_background().await;
+                                    chat.set_voice(models.user.general().tts_enabled);
                                     chat.interrupt(VoiceState::Listening).await?;
                                     self.input = Input::Held {
                                         deadline: Instant::now() + HOLD_LIMIT,
@@ -1652,6 +1662,7 @@ impl InputLoop {
                                 let _ = models.cancel_power(trace)?;
                                 if models.execution.scenarios().busy() {
                                     models.cancel_custom();
+                                    chat.set_voice(models.user.general().tts_enabled);
                                     chat.set_visual_state(VoiceState::Idle)?;
                                 }
                                 continue;
@@ -1813,7 +1824,7 @@ impl InputLoop {
                         }
                         match input {
                             workspace::Input::Send(text) => {
-                                chat.set_voice(false);
+                                chat.begin_workspace_reply()?;
                                 if let Err(error) = models.submit(
                                     chat,
                                     trace,
@@ -1827,11 +1838,19 @@ impl InputLoop {
                                     models
                                         .workspace
                                         .publish(&format!("Ошибка запроса: {error}"));
-                                } else {
+                                } else if chat.is_active()
+                                    || models.execution.has_pending()
+                                    || models.execution.scenarios().busy()
+                                    || models.execution.web().busy()
+                                    || models.execution.screen().busy()
+                                {
                                     models.workspace.begin(
                                         text,
                                         models.execution.has_pending() || chat.answering_question(),
                                     );
+                                } else {
+                                    // Navigation and cursor controls do not produce a reply.
+                                    chat.set_voice(models.user.general().tts_enabled);
                                 }
                             }
                             workspace::Input::New => {
@@ -2124,6 +2143,9 @@ impl InputLoop {
             }
             if now >= next_reminder {
                 next_reminder = now + Duration::from_secs(1);
+                models
+                    .sections
+                    .home_state(models.user.general().tts_enabled, models.local.profile());
                 if let Some(reminder) = models.actions.reminder()? {
                     tray.reminder(reminder);
                     models
@@ -2203,7 +2225,8 @@ impl InputLoop {
                         }
                     }
                     let typed = models.workspace.finish(&answer);
-                    if !typed || outcome != VoiceState::Idle {
+                    // An ordinary answer is already shown in full by the transcript card.
+                    if !typed && outcome != VoiceState::Idle {
                         chat.show_outcome(outcome, &answer);
                     }
                     if !typed
@@ -2277,7 +2300,7 @@ impl InputLoop {
             {
                 if let Some(text) = models.workspace.next_question() {
                     self.clear_input();
-                    chat.set_voice(false);
+                    chat.begin_workspace_reply()?;
                     models.recent_command = None;
                     // Never dispatch deferred desktop actions against a potentially different foreground app.
                     let clock = models.actions.can_answer_time(&text);

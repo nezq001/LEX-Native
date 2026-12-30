@@ -225,9 +225,8 @@ impl Control {
         if saved == 0 {
             return;
         }
-        let speech_card = self.kind == Kind::Switch
-            && unsafe { GetDlgCtrlID(window) } == super::SPEAK_ANSWERS as i32
-            && r.bottom >= px(64);
+        let developer = unsafe { GetDlgCtrlID(window) } == super::DEVELOPER_TAB as i32;
+        let speech_card = self.kind == Kind::Switch && r.bottom >= px(64);
         unsafe {
             let _ = SelectObject(dc, GetStockObject(DC_PEN));
             let _ = SelectObject(dc, GetStockObject(DC_BRUSH));
@@ -237,7 +236,7 @@ impl Control {
         if speech_card {
             let parent = unsafe { GetParent(window) };
             super::paint_label_background(parent, window, dc, || {
-                super::paint_settings(parent, dc, 0)
+                super::paint_settings(parent, dc, if developer { 8 } else { 0 })
             });
             ui_theme::lit_card_surface(dc, r, px(32), true, 8.);
             let icon = RECT {
@@ -258,7 +257,13 @@ impl Control {
                 true,
                 12.,
             );
-            crate::workspace::draw_sidebar_icon(dc, ICON_VOICE, icon, dpi, ui_theme::TEXT);
+            crate::workspace::draw_sidebar_icon(
+                dc,
+                if developer { ICON_CODE } else { ICON_VOICE },
+                icon,
+                dpi,
+                ui_theme::TEXT,
+            );
         }
         let focused = unsafe { GetFocus() } == window
             && unsafe { SendMessageW(window, WM_QUERYUISTATE, WPARAM(0), LPARAM(0)) }.0
@@ -367,7 +372,11 @@ impl Control {
             }
             let compact_speech = speech_card && r.right - r.left < px(170);
             if compact_speech {
-                let caption = w!("Озвучивание");
+                let caption = if developer {
+                    w!("Developer")
+                } else {
+                    w!("Озвучивание")
+                };
                 let label = unsafe { caption.as_wide() };
                 text[..label.len()].copy_from_slice(label);
                 length = label.len();
@@ -386,10 +395,12 @@ impl Control {
                     DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
                 );
                 if speech_card {
-                    let description = if compact_speech {
+                    let description = if developer {
+                        "Добавляет раздел Developer в нижнюю панель"
+                    } else if compact_speech {
                         "Читать вслух"
                     } else {
-                        "Произносить ответы во время диалога"
+                        "Читать ответы вслух"
                     };
                     let mut caption: Vec<_> = description.encode_utf16().collect();
                     r.top = px(35);
@@ -399,7 +410,12 @@ impl Control {
                         crate::typography::at(window, lex_capsule::typography::Role::Caption),
                     );
                     let _ = SetTextColor(dc, ui_theme::MUTED);
-                    let _ = DrawTextW(dc, &mut caption, &mut r, DT_WORDBREAK | DT_NOPREFIX);
+                    let _ = DrawTextW(
+                        dc,
+                        &mut caption,
+                        &mut r,
+                        DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                    );
                 }
             }
         }

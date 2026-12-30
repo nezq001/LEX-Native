@@ -19,8 +19,8 @@ use windows::Win32::{
 };
 
 use super::{
-    COMPOSE_ADD, COMPOSE_COMMAND, COMPOSE_MENTION, COPY_REPLY, FIELD, PICK, POSITION_REPLY_ACTIONS,
-    SEND, STOP_REPLY,
+    COMPOSE_ADD, COMPOSE_COMMAND, COMPOSE_MENTION, COPY_REPLY, FIELD, POSITION_REPLY_ACTIONS, SEND,
+    STOP_REPLY,
 };
 use windows::core::{w, PCWSTR};
 
@@ -80,6 +80,7 @@ const MESSAGE_ROWS: windows::core::PCWSTR = windows::core::w!("LEX.Workspace.Mes
 struct Row {
     start: i32,
     body_start: i32,
+    next_start: Option<i32>,
     end: i32,
     assistant: bool,
 }
@@ -88,7 +89,6 @@ struct Row {
 struct Transcript {
     rows: Vec<Row>,
     layout_width: i32,
-    home_inset: bool,
     buffers: Option<TranscriptBuffers>,
 }
 
@@ -96,6 +96,7 @@ struct TranscriptBuffers {
     size: SIZE,
     text: Canvas,
     composed: Canvas,
+    edge: Option<Canvas>,
 }
 
 struct Canvas {
@@ -154,6 +155,7 @@ pub(super) fn update(editor: HWND, speakers: &[(i32, i32, bool)], draft: Option<
         .map(|&(start, header_end, assistant)| Row {
             start,
             body_start: header_end + 1,
+            next_start: None,
             end,
             assistant,
         })
@@ -162,11 +164,13 @@ pub(super) fn update(editor: HWND, speakers: &[(i32, i32, bool)], draft: Option<
         rows.push(Row {
             start,
             body_start: start + 4,
+            next_start: None,
             end,
             assistant: true,
         });
     }
     for index in 1..rows.len() {
+        rows[index - 1].next_start = Some(rows[index].start);
         rows[index - 1].end = (rows[index].start - 2).max(rows[index - 1].start);
     }
     unsafe {
@@ -198,6 +202,9 @@ unsafe extern "system" fn editor_proc(
                 drop(Box::from_raw(transcript));
             }
             WM_PAINT if !(*transcript).rows.is_empty() => {
+                // Native scrolling can move pixels from the previous composite. Paint
+                // the entire frame even when RichEdit invalidates only an exposed strip.
+                let _ = InvalidateRect(window, None, false);
                 let mut paint = PAINTSTRUCT::default();
                 let dc = BeginPaint(window, &mut paint);
                 compose(window, dc, &mut *transcript);
@@ -223,7 +230,7 @@ unsafe extern "system" fn editor_proc(
                 let result = DefSubclassProc(window, message, w, l);
                 let mut client = RECT::default();
                 let _ = GetClientRect(window, &mut client);
-                let home = is_home(window);
+
                 if client.bottom > 12 {
                     let mut format = RECT::default();
                     SendMessageW(
@@ -233,7 +240,7 @@ unsafe extern "system" fn editor_proc(
                         LPARAM((&mut format as *mut RECT) as isize),
                     );
                     let dpi = crate::ui_theme::window_dpi(window).max(96) as i32;
-                    format.top = ((if home { 9 } else { 12 }) * dpi + 48) / 96;
+                    format.top = (12 * dpi + 48) / 96;
                     format.bottom = (client.bottom - (40 * dpi + 48) / 96).max(format.top + 1);
                     SendMessageW(
                         window,
@@ -242,14 +249,11 @@ unsafe extern "system" fn editor_proc(
                         LPARAM((&format as *const RECT) as isize),
                     );
                 }
-                if client.right > 0
-                    && ((*transcript).layout_width != client.right
-                        || (*transcript).home_inset != home)
-                {
+                if client.right > 0 && (*transcript).layout_width != client.right {
                     (*transcript).layout_width = client.right;
                     reflow(window, &(*transcript).rows);
                 }
-                (*transcript).home_inset = home;
+
                 // Resizing a native child can retain pixels from its old layout.
                 let _ = InvalidateRect(window, None, true);
                 return result;
@@ -383,6 +387,20 @@ pub(super) fn copy_notice(window: HWND, value: &str) {
     }
 }
 
+fn edge_alpha(distance: i32, depth: i32) -> u8 {
+    let t = distance as f32 / (depth - 1).max(1) as f32;
+    (255. * (1. - t * t * (3. - 2. * t))).round() as u8
+}
+
+#[test]
+fn edge_fades_only_into_the_backdrop() {
+    for depth in [20, 25, 30, 40] {
+        let ramp: Vec<_> = (0..depth).map(|i| edge_alpha(i, depth)).collect();
+        assert_eq!((ramp[0], ramp.last()), (255, Some(&0)));
+        assert!(ramp.windows(2).all(|w| w[0] >= w[1]));
+    }
+}
+
 fn compose(window: HWND, target: HDC, transcript: &mut Transcript) {
     unsafe {
         let mut r = RECT::default();
@@ -410,6 +428,13 @@ fn compose(window: HWND, target: HDC, transcript: &mut Transcript) {
                     size,
                     text,
                     composed,
+                    edge: Canvas::new(
+                        target,
+                        SIZE {
+                            cx: r.right,
+                            cy: px(40),
+                        },
+                    ),
                 })
             });
         }
@@ -444,6 +469,44 @@ fn compose(window: HWND, target: HDC, transcript: &mut Transcript) {
             LPARAM((&mut viewport as *mut RECT) as isize),
         );
         let saved = SaveDC(dc);
+        let top = (viewport.top - px(5)).max(0);
+        let bottom = (viewport.bottom + px(5)).min(r.bottom);
+        let depth = (px(40) / 2).min((bottom - top) / 2);
+        let mut info = SCROLLINFO {
+            cbSize: std::mem::size_of::<SCROLLINFO>() as u32,
+            fMask: SIF_ALL,
+            ..Default::default()
+        };
+        let scroll = depth > 0 && GetScrollInfo(window, SB_VERT, &mut info).is_ok();
+        let above = scroll && info.nPos > info.nMin;
+        let below = scroll && i64::from(info.nPos) + i64::from(info.nPage) <= i64::from(info.nMax);
+        // Save the backdrop before drawing. The text buffer is still in use.
+        let mut edges = [None, None];
+        if above || below {
+            if let Some(edge) = &buffers.edge {
+                for (index, (active, y)) in [(above, top), (below, bottom - depth)]
+                    .into_iter()
+                    .enumerate()
+                {
+                    if active
+                        && BitBlt(
+                            edge.dc,
+                            0,
+                            index as i32 * depth,
+                            r.right,
+                            depth,
+                            dc,
+                            0,
+                            y,
+                            SRCCOPY,
+                        )
+                        .is_ok()
+                    {
+                        edges[index] = Some(y);
+                    }
+                }
+            }
+        }
         if saved != 0 && viewport.bottom > viewport.top {
             let _ = IntersectClipRect(
                 dc,
@@ -455,13 +518,16 @@ fn compose(window: HWND, target: HDC, transcript: &mut Transcript) {
         }
         let rows = &transcript.rows;
         let first = rows.partition_point(|row| character_position(window, row.end).y + px(27) < 0);
-        let home = is_home(window);
+
         for row in rows[first..].iter().copied() {
             let rect = message_bounds(window, row, r.right, px);
             if rect.top >= r.bottom {
                 break;
             }
-            let radius = if home { 36 } else { 34 };
+            if rect.bottom <= rect.top || rect.bottom <= top {
+                continue;
+            }
+            let radius = 34;
             // Size the paint surface to the viewport for multi-screen replies.
             let visible = RECT {
                 top: rect.top.max(-px(radius)),
@@ -475,11 +541,10 @@ fn compose(window: HWND, target: HDC, transcript: &mut Transcript) {
                 true,
                 if row.assistant { 8. } else { 3. },
             );
-            let (avatar_left, width, height) = match (home, row.assistant) {
-                (true, true) => (rect.left + px(9), 42, 14),
-                (true, false) => (rect.left + px(8), 27, 27),
-                (false, true) => ((rect.left - px(65)).max(px(4)), 55, 18),
-                (false, false) => (rect.left + px(10), 31, 31),
+            let (avatar_left, width, height) = if row.assistant {
+                ((rect.left - px(65)).max(px(4)), 55, 18)
+            } else {
+                (rect.left + px(10), 31, 31)
             };
             let avatar = RECT {
                 left: avatar_left,
@@ -496,6 +561,32 @@ fn compose(window: HWND, target: HDC, transcript: &mut Transcript) {
         );
         if saved != 0 {
             let _ = RestoreDC(dc, saved);
+        }
+        if let Some(edge) = &buffers.edge {
+            for (index, y) in edges.into_iter().enumerate() {
+                let Some(y) = y else { continue };
+                for line in 0..depth {
+                    let distance = if index == 0 { line } else { depth - 1 - line };
+                    let _ = AlphaBlend(
+                        dc,
+                        0,
+                        y + line,
+                        r.right,
+                        1,
+                        edge.dc,
+                        0,
+                        index as i32 * depth + line,
+                        r.right,
+                        1,
+                        BLENDFUNCTION {
+                            BlendOp: AC_SRC_OVER as u8,
+                            BlendFlags: 0,
+                            SourceConstantAlpha: edge_alpha(distance, depth),
+                            AlphaFormat: 0,
+                        },
+                    );
+                }
+            }
         }
         let _ = BitBlt(target, 0, 0, r.right, r.bottom, dc, 0, 0, SRCCOPY);
         let _ = DeleteObject(brush);
@@ -614,14 +705,7 @@ fn message_bounds(editor: HWND, row: Row, width: i32, px: impl Fn(i32) -> i32) -
     let first = character_position(editor, row.start);
     let last = (row.end - 1).max(row.start);
     let last_position = character_position(editor, last);
-    let home = is_home(editor);
-    let left = (first.x
-        - px(match (home, row.assistant) {
-            (true, true) => 57,
-            (false, true) => 18,
-            (_, false) => 43,
-        }))
-    .max(0);
+    let left = (first.x - px(if row.assistant { 18 } else { 43 })).max(0);
     let maximum_right = width - px(if row.assistant { 18 } else { 3 });
     let first_line = unsafe {
         SendMessageW(
@@ -660,9 +744,7 @@ fn message_bounds(editor: HWND, row: Row, width: i32, px: impl Fn(i32) -> i32) -
             let line_end = (line_start + length.max(1) - 1).min(last as isize);
             longest = longest.max(character_position(editor, line_end as i32).x);
         }
-        let minimum = if home && row.assistant {
-            width * if last_line - first_line >= 2 { 90 } else { 69 } / 100
-        } else if row.assistant && last_line - first_line >= 2 {
+        let minimum = if row.assistant && last_line - first_line >= 2 {
             (width * 69 / 100).max(px(169))
         } else {
             px(169)
@@ -673,7 +755,32 @@ fn message_bounds(editor: HWND, row: Row, width: i32, px: impl Fn(i32) -> i32) -
         left,
         top: first.y - px(5),
         right,
-        bottom: (last_position.y + px(22)).max(first.y + px(32)),
+        bottom: card_bottom(
+            first.y,
+            last_position.y,
+            row.next_start
+                .map(|index| character_position(editor, index).y),
+            px,
+        ),
+    }
+}
+
+fn card_bottom(first: i32, last: i32, next: Option<i32>, px: impl Fn(i32) -> i32) -> i32 {
+    let bottom = (last + px(22)).max(first + px(32));
+    // The next card starts five DIPs above its header. Keep a gap even
+    // when RichEdit's measured lines are shorter than the design minimum.
+    next.map_or(bottom, |y| bottom.min(y - px(8)))
+}
+
+#[test]
+fn adjacent_cards_never_overlap_at_viewport_edges() {
+    for scale in [96, 120, 144, 192] {
+        let px = |v| (v * scale + 48) / 96;
+        for y in [-200, -4, 0, 300] {
+            let next = y + px(35);
+            assert!(card_bottom(y, y + px(20), Some(next), px) < next - px(5));
+            assert_eq!(card_bottom(y, y, None, px), y + px(32));
+        }
     }
 }
 
@@ -809,10 +916,6 @@ pub(super) fn conversation_date(unix: u64, day_marker: bool) -> Option<String> {
         days -= length;
     }
     None
-}
-
-fn is_home(editor: HWND) -> bool {
-    unsafe { !IsWindowVisible(GetDlgItem(GetParent(editor), PICK as i32)).as_bool() }
 }
 
 pub(super) fn reply_bounds(editor: HWND, start: i32) -> Option<RECT> {
@@ -1013,7 +1116,7 @@ fn formatting_preserves_code_and_uses_rich_edit_indices() {
     );
 }
 
-fn draw_avatar(dc: HDC, bounds: RECT, assistant: bool, px: impl Fn(i32) -> i32) {
+pub(super) fn draw_avatar(dc: HDC, bounds: RECT, assistant: bool, px: impl Fn(i32) -> i32) {
     if assistant {
         let face = lex_capsule::face::IDLE;
         vector(dc, bounds, None, || {
@@ -1082,6 +1185,12 @@ fn vector<S: AsRef<str>>(
         return;
     }
     GLYPHS.with_borrow_mut(|glyphs| {
+        // The dashboard face follows continuous resizing. Retain one large size.
+        if mask.is_none() && width > 128 {
+            glyphs.retain(|(key, w, h), _| {
+                !key.is_empty() || *w <= 128 || (*w, *h) == (width, height)
+            });
+        }
         let pixmap = glyphs
             .entry((mask.map_or("", |(svg, _)| svg), width, height))
             .or_insert_with(|| {
@@ -1374,7 +1483,7 @@ impl CopyFeedback {
     }
 }
 
-pub(super) fn draw_chat_action(item: &DRAWITEMSTRUCT, home: bool, copy: f32) {
+pub(super) fn draw_chat_action(item: &DRAWITEMSTRUCT, copy: f32) {
     let id = item.CtlID as usize;
     let dpi = crate::ui_theme::window_dpi(item.hwndItem).max(96) as i32;
     let px = |dip: i32| (dip * dpi + 48) / 96;
@@ -1397,7 +1506,7 @@ pub(super) fn draw_chat_action(item: &DRAWITEMSTRUCT, home: bool, copy: f32) {
         !disabled,
         tint,
     );
-    let labeled_copy = id == COPY_REPLY && (home || area.right - area.left >= px(99));
+    let labeled_copy = id == COPY_REPLY && area.right - area.left >= px(99);
     let center = if labeled_copy {
         area.left + px(17)
     } else {
@@ -1536,10 +1645,8 @@ unsafe extern "system" fn input_cue_proc(
                 let _ = SetTextColor(dc, super::MUTED);
                 let cue = if GetDlgCtrlID(input) == super::EDIT_DETAIL as i32 {
                     "Введите текст задачи, заметки или номер…"
-                } else if IsWindowVisible(GetDlgItem(GetParent(input), PICK as i32)).as_bool() {
-                    "Спроси LEX о чём угодно…"
                 } else {
-                    "Скажи «Лекс» или напиши сообщение…"
+                    "Спроси LEX о чём угодно…"
                 };
                 let mut text: Vec<_> = cue.encode_utf16().collect();
                 let _ = DrawTextW(

@@ -227,6 +227,17 @@ impl Chunk {
         }
     }
 
+    pub(super) fn revealed_end(&self, ms: u32) -> Option<usize> {
+        if self.cancelled.load(Ordering::Acquire) {
+            return None;
+        }
+        let next = self
+            .timings
+            .as_ref()?
+            .partition_point(|word| word.start_ms <= ms);
+        Some(self.ranges.get(next.saturating_sub(1))?.end)
+    }
+
     pub(super) fn word(&self, ms: u32) -> Option<Range<usize>> {
         if self.cancelled.load(Ordering::Acquire) {
             return None;
@@ -358,6 +369,7 @@ mod tests {
         service.alignment = Some(current);
         service.mute();
         assert_eq!(service.alignment.as_ref().unwrap().word(40), None);
+        assert_eq!(service.alignment.as_ref().unwrap().revealed_end(40), None);
         service.stop();
         assert!(service.alignment.is_none());
     }

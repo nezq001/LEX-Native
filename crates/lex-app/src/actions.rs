@@ -698,7 +698,7 @@ impl Actions {
             .or_else(|| question.strip_prefix("что означает "))?;
         let explicit = command.starts_with("команда ");
         let command = command.strip_prefix("команда ").unwrap_or(command);
-        let command = command.trim_matches(['«', '»', '"']);
+        let command = command.trim_matches(['«', '»', '"', '„', '“', '”']);
         let (verb, target) = command.split_once(' ')?;
         let name = target.strip_prefix("приложение ").unwrap_or(target);
         let id = crate::installed_apps::canonical_name(name)?;
@@ -1457,6 +1457,8 @@ mod local_outcome_tests {
             ),
             ("Что значит открыть ДС?", "запустить приложение Discord"),
             ("Что означает команда «закрыть Стим»?", "закрыть окна Steam"),
+            ("Что означает команда „закрыть Стим“?", "закрыть окна Steam"),
+            ("Что означает команда “закрыть Стим”?", "закрыть окна Steam"),
             (
                 "Что значит запустить приложение Хром?",
                 "запустить приложение Google Chrome",

@@ -21,6 +21,18 @@ fn pump_for(duration: Duration) {
 }
 
 fn capture(window: HWND, path: &Path) {
+    if std::env::var_os("LEX_QA_PRINT_CLIENT").is_some() {
+        let frame = screen_capture::capture_qa_client(window);
+        image::save_buffer(
+            path,
+            &frame.rgb,
+            frame.width,
+            frame.height,
+            image::ColorType::Rgb8,
+        )
+        .unwrap();
+        return;
+    }
     unsafe {
         let mut outer = RECT::default();
         let mut client = RECT::default();
@@ -161,11 +173,13 @@ fn windows_workspace_render_dpi_matrix() {
             .into_iter()
             .map(str::to_owned)
             .collect();
-            snapshot.dates = vec![None; snapshot.titles.len()];
+            snapshot.dates = vec![Some(crate::profile::unix_seconds()); snapshot.titles.len()];
         }
         view.dictation_available(true);
         view.voice_ready(true);
+        view.home_state(true, Some(crate::performance::Profile::Balanced));
         let slot = Cell::new(HWND::default());
+        println!("Creating workspace at {dpi} DPI");
         let window = show(
             HWND::default(),
             &slot,
@@ -176,6 +190,7 @@ fn windows_workspace_render_dpi_matrix() {
         );
         assert_ne!(window.0, 0);
         unsafe {
+            println!("Sizing workspace at {dpi} DPI");
             let px = |dip| (dip * dpi as i32 + 48) / 96;
             let mut outer = RECT::default();
             let mut client = RECT::default();
@@ -191,6 +206,7 @@ fn windows_workspace_render_dpi_matrix() {
                 SWP_SHOWWINDOW,
             )
             .unwrap();
+            println!("Rendering workspace at {dpi} DPI");
             pump_for(Duration::from_millis(450));
             println!(
                 "layout dpi {dpi}, physical monitor dpi {}",
@@ -213,6 +229,10 @@ fn windows_workspace_render_dpi_matrix() {
             assert!(status_rect.right + px(10) <= notice_rect.left);
             assert!(status_rect.bottom - status_rect.top >= px(30));
             capture(window, &dir.join("home.png"));
+            SendMessageW(window, WM_COMMAND, WPARAM(CONVERSATION), LPARAM(0));
+            // Flush the first RichEdit layout before starting simulated playback.
+            pump_for(Duration::from_millis(450));
+            assert!(IsWindowVisible(GetDlgItem(window, CHAT_STATUS as i32)).as_bool());
             let phrase = "Проверим окружение и зависимости.";
             let word = "окружение";
             let start = phrase.find(word).unwrap();
@@ -223,9 +243,12 @@ fn windows_workspace_render_dpi_matrix() {
                 snapshot.spoken_word = Some(start..start + word.len());
                 snapshot.revision += 1;
             }
-            pump_for(Duration::from_millis(190));
             let panel = GetWindowLongPtrW(window, GWLP_USERDATA) as *const Panel;
             let mark = read_along::label_range(&Some(start..start + word.len()));
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while (*panel).spoken_mark != mark && Instant::now() < deadline {
+                pump_for(Duration::from_millis(25));
+            }
             assert_eq!((*panel).spoken_mark, mark);
             let len = GetWindowTextW(status, &mut text);
             assert_eq!(String::from_utf16_lossy(&text[..len as usize]), "В работе");
@@ -279,6 +302,10 @@ fn windows_workspace_render_dpi_matrix() {
             SendMessageW(window, WM_COMMAND, WPARAM(GAME_DETAILS), LPARAM(0));
             assert!(IsWindowVisible(summary).as_bool());
             assert!(!IsWindowVisible(details).as_bool());
+            assert!(!IsWindowVisible(GetDlgItem(window, DEVELOPER as i32)).as_bool());
+            view.1.lock().unwrap().developer_tab = true;
+            (*panel).refresh();
+            assert!(IsWindowVisible(GetDlgItem(window, DEVELOPER as i32)).as_bool());
             let hub_slot = Cell::new(HWND::default());
             crate::native_view::hub(
                 window,
@@ -455,6 +482,46 @@ fn windows_chat_live_controls() {
     pump_for(Duration::from_millis(350));
     unsafe {
         let edit = GetDlgItem(window, 305);
+        let _ = ShowWindow(window, SW_MINIMIZE);
+        assert!(IsIconic(window).as_bool());
+        let reopened = show(
+            HWND::default(),
+            &slot,
+            chat.view.clone(),
+            sender.clone(),
+            Updater::new(profile.path().into()),
+            profile.path(),
+        );
+        assert_eq!(reopened, window);
+        assert!(!IsIconic(window).as_bool());
+        for _ in 0..2 {
+            SendMessageW(
+                window,
+                WM_COMMAND,
+                WPARAM(section_command(Section::Dictation)),
+                LPARAM(0),
+            );
+            assert!(IsWindowVisible(GetDlgItem(window, DICTATION_SETTINGS as i32)).as_bool());
+        }
+        SendMessageW(window, WM_COMMAND, WPARAM(QUICK_DICTATION), LPARAM(0));
+        assert!(!IsWindowVisible(GetDlgItem(window, DICTATION_SETTINGS as i32)).as_bool());
+        if let Some(path) = std::env::var_os("LEX_WORKSPACE_DPI_FRAMES") {
+            capture(window, &PathBuf::from(path).join("dashboard.png"));
+        }
+        assert!(!IsWindowVisible(edit).as_bool());
+        assert!(!IsWindowVisible(GetDlgItem(window, DEVELOPER as i32)).as_bool());
+        assert_eq!(GetWindow(window, GW_OWNER), HWND::default());
+        let style = GetWindowLongPtrW(window, GWL_EXSTYLE) as u32;
+        assert_eq!(
+            style & (WS_EX_APPWINDOW | WS_EX_TOOLWINDOW).0,
+            WS_EX_APPWINDOW.0
+        );
+        assert_ne!(
+            SendMessageW(window, WM_GETICON, WPARAM(ICON_BIG as usize), LPARAM(0)).0,
+            0
+        );
+        SendMessageW(window, WM_COMMAND, WPARAM(CONVERSATION), LPARAM(0));
+        assert!(IsWindowVisible(edit).as_bool());
         let button = GetDlgItem(window, SEND as i32);
         let stop = GetDlgItem(window, STOP_REPLY as i32);
         assert!(IsWindowVisible(stop).as_bool() && IsWindowEnabled(stop).as_bool());
@@ -501,7 +568,30 @@ fn windows_chat_live_controls() {
             crate::model_packs::Store::new(profile.path(), profile.path()),
         );
         SendMessageW(window, SELECT_PAGE, WPARAM(109), LPARAM(settings.0));
-        SendMessageW(settings, WM_COMMAND, WPARAM(445), LPARAM(0));
+        SendMessageW(
+            settings,
+            WM_COMMAND,
+            WPARAM(crate::input_settings::DEVELOPER),
+            LPARAM(0),
+        );
+        let toggle = GetDlgItem(settings, 503);
+        for enabled in [true, false] {
+            assert!(IsWindowVisible(toggle).as_bool());
+            SendMessageW(toggle, BM_CLICK, WPARAM(0), LPARAM(0));
+            assert!(matches!(rx.try_recv(),Ok(Command::DeveloperTab(value)) if value==enabled));
+            chat.set_developer_tab(enabled).unwrap();
+            pump_for(Duration::from_millis(240));
+            assert_eq!(
+                IsWindowVisible(GetDlgItem(window, DEVELOPER as i32)).as_bool(),
+                enabled
+            );
+        }
+        SendMessageW(
+            settings,
+            WM_COMMAND,
+            WPARAM(crate::input_settings::INTERFACE),
+            LPARAM(0),
+        );
         pump_for(Duration::from_millis(250));
         let display = GetDlgItem(settings, 502);
         assert!(IsWindowVisible(display).as_bool());
@@ -601,7 +691,7 @@ fn windows_workspace_fits_short_work_area_at_high_dpi() {
             let panel = GetWindowLongPtrW(window, GWLP_USERDATA) as *const Panel;
             let rail = (*panel).rail.frame;
             assert!(rail.top >= 0 && rail.bottom <= client.bottom);
-            for id in BOTTOM_NAV_IDS {
+            for &id in tabs(false) {
                 let r = bounds(GetDlgItem(window, id as i32));
                 assert!(r.top >= rail.top && r.bottom <= client.bottom, "{id} {r:?}");
             }

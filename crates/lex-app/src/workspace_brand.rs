@@ -2,6 +2,290 @@ use crate::ui_theme::{BG, DIVIDER, TEXT};
 use std::cell::RefCell;
 use windows::Win32::{Foundation::*, Graphics::Gdi::*, UI::WindowsAndMessaging::*};
 
+impl super::Panel {
+    pub(super) fn draw_dashboard(&self, window: HWND, dc: HDC, scale: f32) {
+        use super::{media::draw_text, messages, HomeStatus};
+        use crate::{
+            performance::Profile,
+            ui_theme::{card_surface, paint_workspace_wave, MUTED},
+        };
+        use lex_capsule::typography::Role;
+        let px = |n: i32| (n as f32 * scale).round() as i32;
+        let [hero, activity] = self.bounds;
+        let status = RECT {
+            left: hero.right + px(14),
+            right: activity.right,
+            ..hero
+        };
+        for card in [hero, status, activity] {
+            card_surface(dc, card, px(43), true);
+        }
+        let label = |area: RECT, caption: &str, role, color, align| unsafe {
+            draw_text(window, dc, area, caption, role, color, align);
+        };
+        let inset = ((activity.right - hero.left) / 36).clamp(px(18), px(40));
+        let x = hero.left + inset;
+        let height = hero.bottom - hero.top;
+        let wide = hero.right - x >= px(540);
+        let text_right = if wide {
+            x + (hero.right - x) * 56 / 100
+        } else {
+            x + px(236)
+        };
+        let title_top = hero.top + height / 5;
+        let title_bottom = title_top + height / 4;
+        let compact = height < px(186);
+        paint_workspace_wave(dc, hero, scale);
+        if !compact {
+            label(
+                RECT {
+                    left: x,
+                    right: hero.right - inset,
+                    top: hero.top + px(5),
+                    bottom: title_top,
+                },
+                if wide {
+                    "П Е Р С О Н А Л Ь Н Ы Й   А С С И С Т Е Н Т"
+                } else {
+                    "ПЕРСОНАЛЬНЫЙ АССИСТЕНТ"
+                },
+                Role::Caption,
+                MUTED,
+                DT_LEFT,
+            );
+        }
+        let title = match self.home_status {
+            HomeStatus::Starting => "Запуск LEX",
+            HomeStatus::TextOnly => "LEX · текст",
+            _ => "LEX активен",
+        };
+        let mut title_rect = RECT {
+            left: x,
+            right: text_right,
+            top: title_top,
+            bottom: title_bottom,
+        };
+        unsafe {
+            let dpi = crate::ui_theme::window_dpi(window).max(96);
+            let font = lex_capsule::typography::font(
+                Role::Title,
+                if wide {
+                    dpi * (height * 96 / dpi as i32 / 7).clamp(32, 48) as u32 / 24
+                } else {
+                    dpi
+                },
+            );
+            let old = SelectObject(dc, font);
+            let _ = SetBkMode(dc, TRANSPARENT);
+            let _ = SetTextColor(dc, TEXT);
+            let _ = DrawTextW(
+                dc,
+                &mut title.encode_utf16().collect::<Vec<_>>(),
+                &mut title_rect,
+                DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+            );
+            let _ = SelectObject(dc, old);
+        }
+        let lines = match self.home_status {
+            HomeStatus::Starting => ["Подготовка к работе", "Можно открыть разговор."],
+            HomeStatus::TextOnly => [
+                "Голосовой ввод недоступен.",
+                "Откройте «Разговор» для чата.",
+            ],
+            _ if wide => [
+                "Капсула работает в фоновом режиме",
+                "и готова к взаимодействию.",
+            ],
+            _ => ["Капсула работает в фоне.", ""],
+        };
+        let row = (height / 11).clamp(px(17), px(25));
+        for (i, line) in lines.into_iter().enumerate() {
+            let top = title_bottom + row * i as i32;
+            if top + row <= hero.bottom - inset - px(34) {
+                label(
+                    RECT {
+                        left: x,
+                        right: text_right,
+                        top,
+                        bottom: top + row,
+                    },
+                    line,
+                    Role::Body,
+                    MUTED,
+                    DT_LEFT,
+                );
+            }
+        }
+        let width = (hero.right - inset - text_right)
+            .min(height * 11 / 10)
+            .max(1);
+        let right = hero.right - inset;
+        let mid = hero.top + height * 42 / 100;
+        messages::draw_avatar(
+            dc,
+            RECT {
+                left: right - width,
+                right,
+                top: mid - width / 5,
+                bottom: mid + width / 5,
+            },
+            true,
+            px,
+        );
+        let pad = px(16);
+        let inside = |r: RECT| RECT {
+            left: r.left + pad,
+            right: r.right - pad,
+            ..r
+        };
+        let base = status.top + height / 5;
+        label(
+            RECT {
+                top: status.top + px(3),
+                bottom: base,
+                ..inside(status)
+            },
+            "Состояние",
+            Role::Heading,
+            TEXT,
+            DT_LEFT,
+        );
+        let (mic, voice, model) = self.indicators;
+        let items = [
+            (
+                "Микрофон",
+                match mic {
+                    Some(true) => "Готов",
+                    Some(false) => "Неактивен",
+                    None => "Проверка",
+                },
+            ),
+            (
+                "Озвучивание",
+                match voice {
+                    Some(true) => "Вкл.",
+                    Some(false) => "Выкл.",
+                    None => "Проверка",
+                },
+            ),
+            (
+                "Модель ИИ",
+                match model {
+                    Some(Profile::Eco) => "Eco",
+                    Some(Profile::Balanced) => "Balanced",
+                    Some(Profile::Performance) => "Performance",
+                    None => "Ожидание",
+                },
+            ),
+        ];
+        let step = (status.bottom - px(51) - base) / 3;
+        for (i, (name, value)) in items.into_iter().enumerate() {
+            let top = base + i as i32 * step;
+            let area = RECT {
+                top,
+                bottom: top + step,
+                ..inside(status)
+            };
+            let split = area.left + (area.right - area.left) * 54 / 100;
+            label(
+                RECT {
+                    right: split,
+                    ..area
+                },
+                name,
+                Role::Body,
+                MUTED,
+                DT_LEFT,
+            );
+            label(
+                RECT {
+                    left: split,
+                    ..area
+                },
+                value,
+                Role::Emphasis,
+                TEXT,
+                DT_RIGHT,
+            );
+        }
+        if self.dictation_open {
+            return;
+        }
+        let head = activity.top + px(46);
+        label(
+            RECT {
+                right: activity.right - px(137),
+                top: activity.top + px(10),
+                bottom: head,
+                ..inside(activity)
+            },
+            if activity.right - activity.left >= px(375) {
+                "Последняя активность"
+            } else {
+                "Активность"
+            },
+            Role::Heading,
+            TEXT,
+            DT_LEFT,
+        );
+        let mut recent: Vec<_> = self
+            .titles
+            .iter()
+            .enumerate()
+            .filter_map(|(i, title)| {
+                let date = self.chat_dates.get(i).copied().flatten()?;
+                Some((date, title))
+            })
+            .collect();
+        recent.sort_by_key(|(date, _)| std::cmp::Reverse(*date));
+        let count = ((activity.bottom - head - px(8)) / px(26)).clamp(1, 4);
+        let step = (activity.bottom - head - px(8)) / count;
+        if recent.is_empty() {
+            label(
+                RECT {
+                    top: head,
+                    bottom: head + step,
+                    ..inside(activity)
+                },
+                "Здесь появятся ваши беседы",
+                Role::Body,
+                MUTED,
+                DT_LEFT,
+            );
+        }
+        for (i, (date, title)) in recent.into_iter().take(count as usize).enumerate() {
+            let top = head + step * i as i32;
+            let area = RECT {
+                top,
+                bottom: top + step,
+                ..inside(activity)
+            };
+            label(
+                RECT {
+                    right: area.right - px(90),
+                    ..area
+                },
+                title,
+                Role::Body,
+                TEXT,
+                DT_LEFT,
+            );
+            if let Some(time) = messages::conversation_date(date, false) {
+                label(
+                    RECT {
+                        left: area.right - px(86),
+                        ..area
+                    },
+                    &time,
+                    Role::Caption,
+                    MUTED,
+                    DT_RIGHT,
+                );
+            }
+        }
+    }
+}
+
 pub(super) fn title_font(window: HWND) -> HFONT {
     let dpi = crate::ui_theme::window_dpi(window).max(96);
     lex_capsule::typography::font(lex_capsule::typography::Role::Title, dpi * 5 / 4)
@@ -28,20 +312,20 @@ pub(super) fn paint_brand(window: HWND, dc: HDC, scale: f32, home: bool) {
     let left = header_left((client.right as f32 / scale) as i32, home);
     let wide_home = home && left == 196;
     let size = px(if wide_home {
-        98.
+        80.
     } else if left > 108 {
         76.
     } else {
         62.
     });
     let x = px(if wide_home {
-        28.
+        16.
     } else if left > 108 {
         15.
     } else {
         7.
     });
-    let middle = if home { 77. } else { 51. };
+    let middle = if home { 47. } else { 51. };
     let y = px(middle) - size / 2;
     let dirty = RECT {
         left: x,
@@ -135,7 +419,9 @@ pub(super) fn paint_brand(window: HWND, dc: HDC, scale: f32, home: bool) {
             bottom: px(middle + if wide_home { 27. } else { 20. }),
         };
         let _ = SetDCBrushColor(dc, DIVIDER);
-        let _ = FillRect(dc, &rule, HBRUSH(GetStockObject(DC_BRUSH).0));
+        if !home {
+            let _ = FillRect(dc, &rule, HBRUSH(GetStockObject(DC_BRUSH).0));
+        }
         let _ = RestoreDC(dc, handle);
     }
 }
@@ -146,32 +432,14 @@ pub(super) fn unify_caption(window: HWND) {
     use windows::Win32::UI::Controls::{
         SetWindowThemeAttribute, WTA_NONCLIENT, WTA_OPTIONS, WTNCA_NODRAWCAPTION, WTNCA_NODRAWICON,
     };
-    // Some DWM versions suppress the caption text but still paint a fallback
-    // application icon. Override only the small caption icon. Keep ICON_BIG for
-    // the task switcher and leave the system menu and hit testing untouched.
-    static EMPTY_CAPTION_ICON: std::sync::OnceLock<isize> = std::sync::OnceLock::new();
-    let icon = *EMPTY_CAPTION_ICON.get_or_init(|| {
-        unsafe {
-            CreateIcon(
-                HINSTANCE::default(),
-                16,
-                16,
-                1,
-                1,
-                [255u8; 32].as_ptr(),
-                [0u8; 32].as_ptr(),
-            )
-        }
-        .map_or(0, |handle| handle.0)
-    });
+    // Windows borrows these handles for the lifetime of every workspace.
+    static ICON: std::sync::OnceLock<isize> = std::sync::OnceLock::new();
+    let icon = *ICON.get_or_init(|| crate::tray::create_icon().map_or(0, |handle| handle.0));
     if icon != 0 {
-        unsafe {
-            let _ = SendMessageW(
-                window,
-                WM_SETICON,
-                WPARAM(ICON_SMALL as usize),
-                LPARAM(icon),
-            );
+        for size in [ICON_SMALL, ICON_BIG] {
+            unsafe {
+                SendMessageW(window, WM_SETICON, WPARAM(size as usize), LPARAM(icon));
+            }
         }
     }
     let flags = WTNCA_NODRAWCAPTION | WTNCA_NODRAWICON;

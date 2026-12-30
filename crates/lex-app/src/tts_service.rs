@@ -163,6 +163,8 @@ pub(crate) struct Service<'a> {
     aligner: Option<read_along::Aligner>,
     alignment_plan: Option<read_along::Plan>,
     alignment: Option<read_along::Chunk>,
+    caption: Range<usize>,
+    duration_ms: Option<u32>,
     enabled: bool,
     current: Option<Utterance<Playback>>,
     echo_until: Instant,
@@ -177,6 +179,8 @@ impl<'a> Service<'a> {
             aligner: piper.and_then(read_along::Aligner::for_piper),
             alignment_plan: None,
             alignment: None,
+            caption: 0..0,
+            duration_ms: None,
             enabled: piper.is_some(),
             current: None,
             echo_until: Instant::now(),
@@ -227,17 +231,15 @@ impl<'a> Service<'a> {
             |chunk, prepared| {
                 let piper = piper.ok_or_else(|| io::Error::other("speech backend unavailable"))?;
                 *alignment = None;
+                self.duration_ms = None;
                 *plan = aligner.as_ref().and_then(|_| read_along::Plan::new(chunk));
                 if let Some(mut playback) = prepared {
                     if playback.release_prepared() {
                         return Ok(playback);
                     }
                 }
-                if plan.is_some() {
-                    piper.speak_for_alignment(chunk)
-                } else {
-                    piper.speak(chunk)
-                }
+                // The sample clock also drives captions for numbers and mixed scripts.
+                piper.speak_for_alignment(chunk)
             },
         )?;
         if let Some(playback) = &mut current.playback {
@@ -246,10 +248,8 @@ impl<'a> Service<'a> {
                 if let (Some(piper), Some(count)) = (piper, speech_chunk(pending, finished)) {
                     if let Some(chunk) = speech_text(&pending[..count]) {
                         // Speculation is optional. On failure, retry normally at the boundary.
-                        current.prepared = Some((
-                            pending[..count].to_owned(),
-                            piper.prepare(chunk, aligner.is_some()).ok(),
-                        ));
+                        current.prepared =
+                            Some((pending[..count].to_owned(), piper.prepare(chunk, true).ok()));
                     }
                 }
             }
@@ -259,11 +259,24 @@ impl<'a> Service<'a> {
                     *alignment = aligner.submit(plan);
                 }
             }
-            if let Some(alignment) = alignment {
+            if playback.first_output_us().is_some() {
                 if let Some(pcm) = playback.take_alignment_pcm() {
-                    alignment.offer_pcm(pcm);
+                    self.duration_ms = Some((pcm.len() / 16) as u32);
+                    if let Some(alignment) = alignment {
+                        alignment.offer_pcm(pcm);
+                    }
                 }
+            }
+            if let Some(alignment) = alignment {
                 alignment.receive();
+            }
+            if playback.audible_started() {
+                let chunk = &text[current.chunk_start..current.offset];
+                let ms = playback.position_ms().unwrap_or_default();
+                let aligned = alignment.as_ref().and_then(|a| a.revealed_end(ms));
+                let start = current.chunk_start + chunk.len() - chunk.trim_start().len();
+                let end = start + caption_end(chunk.trim(), ms, self.duration_ms, aligned);
+                self.caption = start..end.max(self.caption.end);
             }
         } else {
             *alignment = None;
@@ -276,6 +289,14 @@ impl<'a> Service<'a> {
         }
         Ok(complete)
     }
+    pub(crate) fn caption_range(&self, text: &str) -> Range<usize> {
+        if self.current.as_ref().is_some_and(|u| u.enabled) {
+            self.caption.clone()
+        } else {
+            0..text.len()
+        }
+    }
+
     pub(crate) fn visible<'t>(&self, text: &'t str) -> &'t str {
         self.current
             .as_ref()
@@ -323,8 +344,28 @@ impl<'a> Service<'a> {
     pub(crate) fn stop(&mut self) {
         self.alignment_plan = None;
         self.alignment = None;
+        self.caption = 0..0;
+        self.duration_ms = None;
         self.current = None;
     }
+}
+
+// Prefer measured onsets. Until alignment arrives, estimate progress from
+// the playback clock and PCM duration. Never cut a word or repeat a prefix.
+fn caption_end(text: &str, ms: u32, duration: Option<u32>, aligned: Option<usize>) -> usize {
+    let at = if let Some(end) = aligned {
+        end
+    } else {
+        let chars = text.chars().count();
+        let total = duration.unwrap_or((chars as u32).saturating_mul(75)).max(1);
+        let index = chars * ms.min(total) as usize / total as usize;
+        text.char_indices()
+            .nth(index)
+            .map_or(text.len(), |(i, _)| i)
+    };
+    at + text[at..]
+        .find(char::is_whitespace)
+        .unwrap_or(text.len() - at)
 }
 
 // Piper emits silence for a standalone punctuation tail, which playback treats as a failure.
@@ -402,6 +443,28 @@ fn speech_chunk(text: &str, finished: bool) -> Option<usize> {
 mod tests {
     use super::*;
     use std::{cell::Cell, rc::Rc};
+    #[test]
+    fn captions_follow_onsets_and_fall_back_to_whole_words() {
+        let phrase = "Лекс видит кэш.";
+        assert_eq!(&phrase[..caption_end(phrase, 0, None, None)], "Лекс");
+        assert_eq!(
+            &phrase[..caption_end(phrase, 700, Some(1500), None)],
+            "Лекс видит"
+        );
+        assert_eq!(
+            &phrase[..caption_end(phrase, 1000, Some(1500), Some("Лекс".len()))],
+            "Лекс"
+        );
+        assert_eq!(
+            caption_end(phrase, 1, None, Some(phrase.len() - 1)),
+            phrase.len()
+        );
+        assert_eq!(
+            caption_end("В 12:30", 800, Some(700), None),
+            "В 12:30".len()
+        );
+    }
+
     struct Fake {
         done: Rc<Cell<bool>>,
         muted: Rc<Cell<bool>>,

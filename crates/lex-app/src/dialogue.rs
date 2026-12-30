@@ -126,6 +126,7 @@ impl VoiceOptions {
 }
 
 struct VoiceVisuals {
+    workspace: bool,
     ui: Option<VoiceCapsule>,
     state: VoiceState,
     partial: std::cell::RefCell<String>,
@@ -134,6 +135,7 @@ struct VoiceVisuals {
 impl Default for VoiceVisuals {
     fn default() -> Self {
         Self {
+            workspace: false,
             ui: None,
             state: VoiceState::Idle,
             partial: Default::default(),
@@ -155,10 +157,15 @@ impl VoiceVisuals {
         };
         emit(&json!({"event":"capsule_state","state":VoiceState::Idle.name()}))?;
         Ok(Self {
+            workspace: false,
             ui: Some(ui),
             state: VoiceState::Idle,
             partial: Default::default(),
         })
+    }
+
+    fn reply_ui(&self) -> Option<&VoiceCapsule> {
+        self.ui.as_ref().filter(|_| !self.workspace)
     }
 
     fn set(&mut self, state: VoiceState) -> AudioResult<()> {
@@ -171,7 +178,7 @@ impl VoiceVisuals {
             ) {
                 self.partial.get_mut().clear();
             }
-            if let Some(ui) = &self.ui {
+            if let Some(ui) = self.reply_ui() {
                 if leaving_playback {
                     ui.playback_level(0.);
                 }
@@ -260,7 +267,7 @@ impl<'a> Chat<'a> {
     }
 
     pub(crate) fn show_outcome(&self, state: VoiceState, text: &str) {
-        if let Some(ui) = &self.visuals.ui {
+        if let Some(ui) = self.visuals.reply_ui() {
             ui.show_result(state, text);
         }
     }
@@ -358,7 +365,25 @@ impl<'a> Chat<'a> {
         self.tts.spoken_chunk(&self.turn.as_ref()?.output)
     }
 
+    pub(crate) fn begin_workspace_reply(&mut self) -> AudioResult<()> {
+        self.visuals.set(VoiceState::Idle)?;
+        self.visuals.workspace = true;
+        self.tts.set_enabled(false);
+        Ok(())
+    }
+
+    // A command with only a visual result must also complete a typed turn.
+    pub(crate) fn command_notice(&mut self, state: VoiceState, text: &str) -> AudioResult<()> {
+        if self.visuals.workspace {
+            self.reply_outcome(text.to_owned(), state)
+        } else {
+            self.show_outcome(state, text);
+            Ok(())
+        }
+    }
+
     pub(crate) fn set_voice(&mut self, enabled: bool) {
+        self.visuals.workspace = false;
         self.tts.set_enabled(enabled);
     }
 
@@ -415,7 +440,7 @@ impl<'a> Chat<'a> {
         self.generation_failed = false;
         self.tts.begin(started)?;
         if outcome == VoiceState::Idle && !self.tts.visible(&text).is_empty() {
-            if let Some(ui) = &self.visuals.ui {
+            if let Some(ui) = self.visuals.reply_ui() {
                 ui.answer(&text);
             }
         }
@@ -492,7 +517,7 @@ impl<'a> Chat<'a> {
             return Ok(());
         };
         let had_generation = turn.generation.is_some();
-        let previous_len = self.tts.visible(&turn.output).len();
+        let previous = self.tts.caption_range(&turn.output);
         for _ in 0..16 {
             let Some(generation) = &mut turn.generation else {
                 break;
@@ -536,20 +561,23 @@ impl<'a> Chat<'a> {
             })?;
         if let Some(error) = self.tts.take_error() {
             self.speech_error = Some(error);
-            self.visuals.set(if turn.generation.is_some() {
-                VoiceState::Thinking
-            } else {
-                VoiceState::Idle
-            })?;
+            // Completion publishes the final caption before Idle starts its timeout.
+            if !complete {
+                self.visuals.set(VoiceState::Thinking)?;
+            }
         }
-        let visible = self.tts.visible(&turn.output);
-        if visible.len() != previous_len
+        let caption = if complete {
+            0..turn.output.len()
+        } else {
+            self.tts.caption_range(&turn.output)
+        };
+        if caption != previous
             && (turn.first_text_us.is_some()
                 || turn.outcome == VoiceState::Idle
                 || self.tts.first_audio_us().is_some())
         {
-            if let Some(ui) = &self.visuals.ui {
-                ui.answer(visible);
+            if let Some(ui) = self.visuals.reply_ui() {
+                ui.answer(&turn.output[caption]);
             }
         }
         if self.visuals.state == VoiceState::Speaking {
@@ -745,6 +773,21 @@ async fn replay_interruption(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workspace_routing_is_independent_of_speech_preference() {
+        let mut chat = Chat::new(None);
+        chat.set_visual_state(VoiceState::Listening).unwrap();
+        chat.begin_workspace_reply().unwrap();
+        assert_eq!(chat.visual_state(), VoiceState::Idle);
+        assert!(chat.visuals.workspace);
+        chat.command_notice(VoiceState::Error, "Нет команды")
+            .unwrap();
+        chat.tick().unwrap();
+        assert_eq!(chat.take_reply().unwrap().0, "Нет команды");
+        chat.set_voice(false);
+        assert!(!chat.visuals.workspace);
+    }
 
     #[tokio::test]
     async fn local_explanation_keeps_only_the_finished_dialogue() -> AudioResult<()> {

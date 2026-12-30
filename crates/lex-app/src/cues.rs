@@ -35,11 +35,11 @@ impl Cue {
             Self::Accepted => (1, include_bytes!("../assets/sounds/accepted.wav")),
             Self::Complete => (2, include_bytes!("../assets/sounds/complete.wav")),
         };
-        let quiet = WAVES[index].get_or_init(|| lower_gain(wave));
+        let samples = WAVES[index].get_or_init(|| cue_gain(wave));
         // SND_MEMORY plays the WAV in place, so the buffer must outlive the sound.
         unsafe {
             PlaySoundW(
-                quiet.as_ptr().cast(),
+                samples.as_ptr().cast(),
                 0,
                 SND_ASYNC | SND_NODEFAULT | SND_MEMORY,
             );
@@ -47,16 +47,17 @@ impl Cue {
     }
 }
 
-fn lower_gain(wave: &[u8]) -> Vec<u8> {
-    let mut quiet = wave.to_vec();
+fn cue_gain(wave: &[u8]) -> Vec<u8> {
+    let mut data = wave.to_vec();
     let mut offset = 12;
-    while let Some(chunk) = quiet.get(offset..offset + 8) {
+    while let Some(chunk) = data.get(offset..offset + 8) {
         let len = u32::from_le_bytes(chunk[4..8].try_into().expect("WAV chunk size")) as usize;
         if &chunk[..4] == b"data" {
-            if let Some(pcm) = quiet.get_mut(offset + 8..offset + 8 + len) {
+            if let Some(pcm) = data.get_mut(offset + 8..offset + 8 + len) {
                 for sample in pcm.chunks_exact_mut(2) {
-                    let volume =
-                        (i32::from(i16::from_le_bytes([sample[0], sample[1]])) * 3 / 4) as i16;
+                    let volume = (i32::from(i16::from_le_bytes([sample[0], sample[1]])) * 3 / 2)
+                        .clamp(i16::MIN as i32, i16::MAX as i32)
+                        as i16;
                     sample.copy_from_slice(&volume.to_le_bytes());
                 }
             }
@@ -64,5 +65,24 @@ fn lower_gain(wave: &[u8]) -> Vec<u8> {
         }
         offset += 8 + len + (len % 2);
     }
-    quiet
+    data
+}
+
+#[test]
+fn cue_gain_leaves_headroom_on_all_three_signals() {
+    for wav in [
+        include_bytes!("../assets/sounds/wake.wav").as_slice(),
+        include_bytes!("../assets/sounds/accepted.wav").as_slice(),
+        include_bytes!("../assets/sounds/complete.wav").as_slice(),
+    ] {
+        assert_eq!(&wav[36..40], b"data");
+        let scaled = cue_gain(wav);
+        assert_eq!(scaled[..44], wav[..44]);
+        let peak = scaled[44..]
+            .chunks_exact(2)
+            .map(|v| i16::from_le_bytes([v[0], v[1]]).unsigned_abs())
+            .max()
+            .unwrap();
+        assert!((10000..32767).contains(&peak));
+    }
 }
