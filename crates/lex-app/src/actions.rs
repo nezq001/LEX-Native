@@ -558,15 +558,102 @@ pub(crate) fn local_time() -> String {
     format!("Сейчас {:02}:{:02}.", now.wHour, now.wMinute)
 }
 
-pub(crate) fn asks_local_time(normalized: &str) -> bool {
+const TIME_VERBS: [&str; 3] = ["скажи", "подскажи", "покажи"];
+
+pub(crate) fn asks_local_time(text: &str) -> bool {
+    // Quotes and symbols can change the question (e.g. a country flag).
+    let text = text.trim().trim_end_matches(['.', '!', '?']);
+    if !text
+        .chars()
+        .all(|c| c.is_alphabetic() || c.is_whitespace() || c == ',')
+    {
+        return false;
+    }
+    let key = crate::custom_commands::key(text);
+    let normalized = key.as_str();
+    let question = normalized.strip_prefix("а ").unwrap_or(normalized);
+    let question = question.strip_prefix("пожалуйста ").unwrap_or(question);
+    let request = question
+        .split_once(' ')
+        .and_then(|(verb, rest)| TIME_VERBS.contains(&verb).then_some(rest));
+    let question = request
+        .map(|words| words.strip_prefix("мне ").unwrap_or(words))
+        .unwrap_or(question);
+    let question = question.strip_prefix("пожалуйста ").unwrap_or(question);
+    let question = question.strip_suffix(" пожалуйста").unwrap_or(question);
+    // Match the complete question so a duration or another time zone goes to dialogue.
     matches!(
-        normalized,
+        question,
         "который час"
             | "который сейчас час"
+            | "который час сейчас"
+            | "какое сейчас время"
+            | "какое время сейчас"
             | "сколько времени"
             | "сколько сейчас времени"
             | "сколько времени сейчас"
-    )
+    ) || (request.is_some() && matches!(question, "время" | "текущее время"))
+}
+
+pub(crate) fn spoken_time_query(text: &str, is_custom: impl Fn(&str) -> bool) -> bool {
+    if !asks_local_time(text) || is_custom(text) {
+        return false;
+    }
+    // Vosk can hear «скажи» as «покажи». Keep the second pass for competing commands.
+    let key = crate::custom_commands::key(text);
+    let Some(verb) = key
+        .split_whitespace()
+        .find(|word| TIME_VERBS.contains(word))
+    else {
+        return true;
+    };
+    TIME_VERBS
+        .iter()
+        .all(|other| *other == verb || !is_custom(&key.replacen(verb, other, 1)))
+}
+
+pub(crate) fn app_command_warning(preview: &str) -> bool {
+    let question = preview.strip_prefix("а ").unwrap_or(preview);
+    let mut words = question.split_whitespace();
+    preview
+        .split_whitespace()
+        .any(|w| matches!(w, "не" | "нет" | "нельзя" | "стоп"))
+        // Vosk can lose the first consonant of «что означает» or «что такое».
+        || matches!(
+            (words.next(), words.next()),
+            (Some("что" | "как" | "почему" | "зачем" | "объясни" | "объясните" | "значит" | "означает"), _)
+                | (Some("то" | "так"), Some("значит" | "означает"))
+                | (Some("то" | "ты"), Some("такое"))
+                | (Some("можно" | "нужно"), Some("ли"))
+        )
+}
+
+// Never turn an alternative transcription into an app command.
+pub(crate) fn direct_app_command(text: &str) -> Option<(&'static str, &str)> {
+    let (verb, target) = text.split_once(' ')?;
+    match verb {
+        "открой" | "откройте" | "открыть" | "запусти" | "запустить" | "запустите" | "open"
+        | "launch" => Some(("open", target)),
+        "закрой" | "закройте" | "закрыть" | "close" => Some(("close", target)),
+        _ => None,
+    }
+}
+
+// A noisy preview can veto a different app, never choose a target for execution.
+fn preview_app_with_extra_vowel(name: &str) -> Option<String> {
+    use crate::installed_apps::canonical_name;
+    // Vosk can insert a vowel (хром → хором) or retain a case ending.
+    if !(5..=10).contains(&name.chars().count()) || !name.chars().all(|c| matches!(c, 'а'..='я'))
+    {
+        return None;
+    }
+    name.char_indices()
+        .filter(|(_, c)| "аеиоуыэюя".contains(*c))
+        .find_map(|(i, _)| {
+            let mut shorter = name.to_owned();
+            shorter.remove(i);
+            canonical_name(&shorter).is_some().then_some(shorter)
+        })
 }
 
 fn close_reference(text: &str) -> bool {
@@ -600,6 +687,58 @@ pub struct Actions {
 }
 
 impl Actions {
+    pub(crate) fn can_answer_time(&self, text: &str) -> bool {
+        asks_local_time(text) && self.custom.command(text).is_none()
+    }
+
+    pub(crate) fn app_explanation(&self, text: &str, in_dialogue: bool) -> Option<String> {
+        let question = text.trim().trim_end_matches(['.', '?', '!']).to_lowercase();
+        let command = question
+            .strip_prefix("что значит ")
+            .or_else(|| question.strip_prefix("что означает "))?;
+        let explicit = command.starts_with("команда ");
+        let command = command.strip_prefix("команда ").unwrap_or(command);
+        let command = command.trim_matches(['«', '»', '"']);
+        let (verb, target) = command.split_once(' ')?;
+        let name = target.strip_prefix("приложение ").unwrap_or(target);
+        let id = crate::installed_apps::canonical_name(name)?;
+        // Keep ambiguous nouns and abbreviations in the current conversation.
+        if in_dialogue
+            && !explicit
+            && name == target
+            && matches!(name, "телега" | "хром" | "тг" | "дс")
+        {
+            return None;
+        }
+        if self.custom.command(text).is_some()
+            || self.custom.command(command).is_some()
+            || self.custom.alias(target).is_some()
+            || self.app_id(name) != id
+        {
+            return None;
+        }
+        let app = match id {
+            "steam" => "Steam",
+            "discord" => "Discord",
+            "chrome" => "Google Chrome",
+            "telegram" => "Telegram",
+            _ => return None,
+        };
+        match verb {
+            "открыть" | "запустить" => {
+                Some(format!("В LEX это просьба запустить приложение {app}."))
+            }
+            "закрыть" => Some(format!(
+                "В LEX это просьба закрыть окна {app}. Приложение может продолжить работу в фоне."
+            )),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn can_answer_spoken_time(&self, text: &str) -> bool {
+        spoken_time_query(text, |query| self.custom.command(query).is_some())
+    }
+
     pub(crate) fn registered_apps(&self) -> Vec<String> {
         self.applications.registered_apps()
     }
@@ -773,7 +912,7 @@ impl Actions {
         let normalized = clean.to_lowercase().replace('ё', "е");
         let normalized = normalized.as_str();
         let response = match normalized {
-            _ if asks_local_time(normalized) => local_time(),
+            _ if self.can_answer_time(text) => local_time(),
             "что у меня открыто" | "покажи окна" | "список окон" =>
             {
                 let result = self.session.voice(Call::WindowsList(Empty {}))?;
@@ -930,6 +1069,49 @@ impl Actions {
             return None;
         }
         website_target(target, |name| self.has_app(name))
+    }
+
+    // Resolve both names against the same catalog, including aliases. Never run the preview.
+    pub(crate) fn disputed_app_request(&self, preview: &str, text: &str) -> bool {
+        let heard = custom_commands::key(text);
+        let Some((action, target)) = direct_app_command(&heard) else {
+            return false;
+        };
+        if heard == preview {
+            return false;
+        }
+        if app_command_warning(preview) {
+            return true;
+        }
+        let Some((other, name)) = direct_app_command(preview) else {
+            // The preview may lose the verb while retaining a clear name.
+            return preview.split_whitespace().next_back().is_some_and(|last| {
+                (crate::installed_apps::canonical_name(last).is_some()
+                    || self.custom.alias(last).is_some())
+                    && !preview
+                        .strip_suffix(target)
+                        .is_some_and(|s| s.is_empty() || s.ends_with(' '))
+                    && self.app_id(last) != self.app_id(target)
+            });
+        };
+        if other != action {
+            return true;
+        }
+        if self.app_id(name) == self.app_id(target) {
+            return false;
+        }
+        if crate::steam::is_deadlock(name)
+            && crate::steam::is_deadlock(target)
+            && !self.has_app(name)
+            && !self.has_app(target)
+        {
+            return false;
+        }
+        self.has_app(name)
+            || crate::installed_apps::canonical_name(name).is_some()
+            || crate::steam::is_deadlock(name)
+            || preview_app_with_extra_vowel(name)
+                .is_some_and(|shorter| self.app_id(&shorter) != self.app_id(target))
     }
 
     pub(crate) fn has_app(&self, name: &str) -> bool {
@@ -1190,6 +1372,19 @@ mod local_outcome_tests {
             "Сколько времени",
             "Сколько сейчас времени?",
             "Который сейчас час.",
+            "Который час сейчас?",
+            "Какое сейчас время?",
+            "Скажи, пожалуйста, который час?",
+            "Пожалуйста, подскажи, сколько времени.",
+            "Подскажи, сколько сейчас времени?",
+            "Который час, пожалуйста?",
+            "Скажи время.",
+            "А сколько сейчас времени?",
+            "Скажи мне, который  час?",
+            "Покажи время.",
+            "Покажи, который час?",
+            "Покажи мне текущее время!",
+            "А покажи, пожалуйста, сколько сейчас времени?",
         ] {
             let answer = actions.run(request, None).expect("local clock");
             let time = answer
@@ -1200,10 +1395,209 @@ mod local_outcome_tests {
             assert!(hour.parse::<u8>().unwrap() < 24);
             assert!(minute.len() == 2 && minute.parse::<u8>().unwrap() < 60);
         }
-        for request in ["Сколько времени в Токио?", "Что означает слово стоп?"]
-        {
+        for request in [
+            "Сколько времени в Токио?",
+            "Что означает слово стоп?",
+            "Который час в Токио?",
+            "Сколько времени нужно, чтобы выучить русский?",
+            "Подскажи, сколько времени прошло?",
+            "Не говори, который час.",
+            "Скажи, который час и какая погода?",
+            "Время.",
+            "Что такое время?",
+            "Каждый пожалуйста который час",
+            "Не показывай время.",
+            "Покажи время в Токио.",
+            "Покажи время работы.",
+            "Покажи время на экране.",
+            "Покажи время и дату.",
+            "Покажи таймер.",
+            "Покажи «время».",
+            "Который час 🇯🇵?",
+            "Скажи «время».",
+        ] {
             assert!(actions.run(request, None).is_none());
         }
+    }
+
+    #[test]
+    fn clock_shortcuts_respect_custom_phrases() {
+        use crate::custom_commands::{Entry, Kind};
+
+        let profile = TestProfile::new();
+        let mut actions = Actions::open(profile.path()).unwrap();
+        actions.custom.entries.push(Entry {
+            title: "Пример".into(),
+            phrases: "скажи время".into(),
+            kind: Kind::Command,
+            content: "скажи Добрый день".into(),
+        });
+        assert!(!actions.can_answer_time("Скажи время!"));
+        assert!(actions.can_answer_time("Который час?"));
+        assert!(actions.can_answer_time("Покажи время!"));
+        assert!(!actions.can_answer_spoken_time("Покажи время!"));
+        assert!(!actions.can_answer_spoken_time("Подскажи время"));
+        assert!(actions.can_answer_spoken_time("Покажи, который час?"));
+
+        actions.custom.entries[0].phrases = "Покажи время; покажи мне время".into();
+        assert!(!actions.can_answer_time("Покажи время!"));
+        assert!(!actions.can_answer_spoken_time("Покажи время!"));
+        assert!(!actions.can_answer_spoken_time("Скажи мне время."));
+        assert!(actions.can_answer_time("Скажи мне время."));
+    }
+
+    #[test]
+    fn app_explanations_require_a_whole_question_and_preserve_aliases() {
+        let profile = TestProfile::new();
+        let mut actions = Actions::open(profile.path()).unwrap();
+        for (question, expected) in [
+            (
+                "Что значит открыть телега?",
+                "запустить приложение Telegram",
+            ),
+            ("Что значит открыть ДС?", "запустить приложение Discord"),
+            ("Что означает команда «закрыть Стим»?", "закрыть окна Steam"),
+            (
+                "Что значит запустить приложение Хром?",
+                "запустить приложение Google Chrome",
+            ),
+        ] {
+            assert!(actions
+                .app_explanation(question, false)
+                .unwrap()
+                .contains(expected));
+        }
+        for text in [
+            "Закрой Стим.",
+            "Что значит не открывать Телеграм?",
+            "Как открыть телегу?",
+            "Что значит открыть телегу с сеном?",
+            "Что значит открыть ТГ и ДС?",
+            "Что значит открыть Team?",
+            "Что значит открыть Steam++?",
+        ] {
+            assert!(actions.app_explanation(text, false).is_none(), "{text}");
+        }
+        for name in ["телега", "хром", "тг", "дс"] {
+            assert!(actions
+                .app_explanation(&format!("Что значит открыть {name}?"), true)
+                .is_none());
+            assert!(actions
+                .app_explanation(&format!("Что значит открыть приложение {name}?"), true)
+                .is_some());
+        }
+        assert!(actions
+            .app_explanation("Что значит команда «открыть ТГ»?", true)
+            .is_some());
+        assert!(actions
+            .app_explanation("Что значит закрыть Discord?", true)
+            .is_some());
+        actions.custom.entries.push(crate::custom_commands::Entry {
+            title: "Особое действие".into(),
+            phrases: "открыть тг".into(),
+            kind: crate::custom_commands::Kind::Command,
+            content: "скажи Добрый день".into(),
+        });
+        assert!(actions
+            .app_explanation("Что значит команда «открыть ТГ»?", true)
+            .is_none());
+        actions.custom.entries.clear();
+        actions.custom.entries.push(crate::custom_commands::Entry {
+            title: "Мой клиент".into(),
+            phrases: "тг".into(),
+            kind: crate::custom_commands::Kind::Alias,
+            content: "other".into(),
+        });
+        assert!(actions
+            .app_explanation("Что значит открыть ТГ?", false)
+            .is_none());
+        actions.custom.entries[0].phrases = "приложение тг".into();
+        assert!(actions
+            .app_explanation("Что значит открыть приложение ТГ?", true)
+            .is_none());
+    }
+
+    #[test]
+    fn conflicting_spoken_apps_use_the_catalog_without_execution() {
+        let profile = TestProfile::new();
+        let exe = std::env::current_exe().unwrap();
+        let apps = [
+            "lego",
+            "team",
+            "telegram",
+            "steam",
+            "discord",
+            "chrome",
+            "notepad",
+            "calculator",
+        ]
+        .map(
+            |id| serde_json::json!({"id":id, "executable":exe,"args":[],"working_directory":null}),
+        );
+        std::fs::write(
+            profile.path().join("catalog.json"),
+            serde_json::to_vec(&serde_json::json!({"applications":apps})).unwrap(),
+        )
+        .unwrap();
+        let mut actions = Actions::open(profile.path()).unwrap();
+        for (preview, heard) in [
+            ("открой телега", "Откройте Lego."),
+            ("а то и телега", "Откройте Lego."),
+            ("запусти хором", "Запусти Home."),
+            ("запусти хрома", "Запусти Discord."),
+            ("то значит открыть хром", "Открыть Chrome."),
+            ("открой lego", "Открой Telegram."),
+            ("закрой team", "Закрой Steam."),
+            ("закрой калькулятор", "Закрой блокнот."),
+            ("закрой стим", "Запусти Steam."),
+            ("открой стим", "Запусти Discord"),
+            ("не закрывай стим", "Закрой Steam."),
+            ("что значит открыть телеграм", "Открыть Телеграм."),
+        ] {
+            assert!(
+                actions.disputed_app_request(preview, heard),
+                "{preview} / {heard}"
+            );
+        }
+        for (preview, heard) in [
+            ("открой телега", "Откройте Telegram."),
+            ("а то и телега", "Откройте Telegram."),
+            ("запусти хором", "Запусти Chrome."),
+            ("открой стима", "Открой Steam."),
+            ("запусти хором", "Запусти хором."),
+            ("запусти хором", "Что значит запустить Home?"),
+            ("открой кот", "Открой Discord."),
+            ("за кого есть им", "Закрой Steam."),
+            ("не закрывай стим", "Не закрывай Steam."),
+            ("открой телега", "Что значит открыть Telegram?"),
+            ("закрой team", "Закрой Team."),
+        ] {
+            assert!(
+                !actions.disputed_app_request(preview, heard),
+                "{preview} / {heard}"
+            );
+        }
+        actions.custom.entries.push(crate::custom_commands::Entry {
+            title: "Тест".into(),
+            phrases: "кот".into(),
+            kind: crate::custom_commands::Kind::Alias,
+            content: "telegram".into(),
+        });
+        assert!(actions.disputed_app_request("открой кот", "Открой Discord."));
+        assert!(!actions.disputed_app_request("открой кот", "Открой Telegram."));
+        assert!(actions.disputed_app_request("а то и кот", "Открой Discord."));
+        assert!(actions.disputed_app_request("а то и кот", "Открой Здесь Кот."));
+        assert!(!actions.disputed_app_request("а то и кот", "Открой Telegram."));
+        assert!(!actions.disputed_app_request("открой значит хром", "Открой Chrome."));
+        actions.custom.entries.push(crate::custom_commands::Entry {
+            title: "Браузер".into(),
+            phrases: "хром".into(),
+            kind: crate::custom_commands::Kind::Alias,
+            content: "chromium-portable".into(),
+        });
+        assert!(!actions.disputed_app_request("запусти хором", "Запусти хром."));
+        assert!(actions.disputed_app_request("запусти хором", "Запусти Chrome."));
+        assert!(!actions.disputed_app_request("а то и гугл хром", "Открой Гугл Хром."));
     }
 
     #[test]

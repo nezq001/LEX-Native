@@ -358,7 +358,7 @@ impl Service {
         &mut self,
         request: RecognitionRequest<'_>,
         worker: Option<Worker>,
-        is_custom: impl Fn(&str) -> bool,
+        is_custom: impl Fn(&str) -> bool + Send + 'static,
         make_prompt: impl FnOnce(&str) -> String,
     ) -> std::io::Result<Option<Started>> {
         if !self.available() {
@@ -503,6 +503,9 @@ impl Service {
     }
     pub fn buffer_wake(&mut self, at: Instant) {
         self.buffers.buffer_wake(at);
+    }
+    pub fn ready_for_wake_command(&self, provisional: bool) -> bool {
+        !provisional && !self.busy() && !self.backlog_has_voice()
     }
     pub fn backlog_has_voice(&self) -> bool {
         self.buffers

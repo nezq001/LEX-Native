@@ -6,6 +6,8 @@ use lex_audio::{
 };
 use serde::Serialize;
 
+const COMMAND_MS: u64 = 140;
+
 pub struct Wake<'a> {
     model: &'a Vosk,
     detector: Speech<'a>,
@@ -116,7 +118,7 @@ impl<'a> Wake<'a> {
                         .or_else(|| continuation_boundary(self.preview_end_ms, last_active_ms));
                     let result = if let Some(end) = end {
                         let mut text = String::new();
-                        let has_command = last_active_ms.saturating_sub(end) >= 140;
+                        let has_command = last_active_ms.saturating_sub(end) >= COMMAND_MS;
                         let from = audio_ms.saturating_sub(self.buffered.len() as u64 * 20);
                         // Retain the end of the wake word to avoid clipping the first command phoneme.
                         let command_offset = has_command.then(|| {
@@ -149,7 +151,17 @@ impl<'a> Wake<'a> {
                             append(&mut text, &command.finish_now()?);
                         }
                         let pcm: Vec<_> = self.buffered.iter().flatten().copied().collect();
-                        if !has_command && self.model.confusable_wake(&pcm)? {
+                        // A suffix of a single word like «лексика» can sound like a short command.
+                        let after_ms = if has_command {
+                            last_active_ms
+                                .saturating_sub(from)
+                                .saturating_sub(COMMAND_MS)
+                        } else {
+                            0
+                        };
+                        if text.split_whitespace().nth(1).is_none()
+                            && self.model.confusable_wake(&pcm, after_ms)?
+                        {
                             Some(WakeEvent::Rejected)
                         } else {
                             Some(WakeEvent::Matched {
@@ -206,7 +218,7 @@ impl<'a> Wake<'a> {
 // The preview was already checked against the onset. A changed final segmentation
 // can be retried with the whole utterance, but only if it contains a continuation.
 fn continuation_boundary(preview: Option<u64>, last_active_ms: u64) -> Option<u64> {
-    preview.filter(|end| last_active_ms.saturating_sub(*end) >= 140)
+    preview.filter(|end| last_active_ms.saturating_sub(*end) >= COMMAND_MS)
 }
 
 pub fn append(output: &mut String, part: &str) {

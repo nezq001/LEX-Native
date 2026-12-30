@@ -97,6 +97,118 @@ pub struct Engine {
     ready: Ready,
 }
 
+fn bounded_history_text(text: &str, budget: usize) -> String {
+    if text.len() <= budget {
+        return text.to_owned();
+    }
+    let separator = "\n…\n";
+    let Some(budget) = budget.checked_sub(separator.len()) else {
+        return String::new();
+    };
+    let mut head_end = budget / 2;
+    while !text.is_char_boundary(head_end) {
+        head_end -= 1;
+    }
+    let mut tail_start = text.len() - (budget - head_end);
+    while !text.is_char_boundary(tail_start) {
+        tail_start += 1;
+    }
+    format!("{}{separator}{}", &text[..head_end], &text[tail_start..])
+}
+
+// Complete an elliptical unit question only in the model input, never in the archive.
+fn time_followup(history: &[Message], prompt: &str) -> Option<String> {
+    let [.., request, reply] = history else {
+        return None;
+    };
+    if request.role != "user" || reply.role != "assistant" {
+        return None;
+    }
+    let question = request
+        .content
+        .trim()
+        .trim_end_matches(['?', '.'])
+        .to_lowercase();
+    let (unit, source) = question.strip_prefix("сколько ")?.split_once(" в ")?;
+    let plural = match source {
+        "минуте" if unit == "секунд" => "минутах",
+        "часе" if matches!(unit, "секунд" | "минут") => "часах",
+        "сутках" if matches!(unit, "секунд" | "минут" | "часов") => "сутках",
+        "неделе" if matches!(unit, "часов" | "дней" | "суток") => "неделях",
+        _ => return None,
+    };
+    let text = prompt
+        .trim()
+        .trim_end_matches(['.', '!', '?'])
+        .to_lowercase();
+    let (short, style) = text.split_once(['?', '.'])?;
+    if !matches!(style.trim(), "назови только число" | "только число") {
+        return None;
+    }
+    let amount = short
+        .strip_prefix("а в ")
+        .or_else(|| short.strip_prefix("а "))
+        // A short ASR variant of «а в двух»; do not generalize to other lower bounds.
+        .or_else(|| {
+            (short == "от двух" && style.trim() == "назови только число").then_some("двух")
+        })?;
+    if !matches!(
+        amount,
+        "двух"
+            | "трех"
+            | "трёх"
+            | "четырех"
+            | "четырёх"
+            | "пяти"
+            | "шести"
+            | "семи"
+            | "восьми"
+            | "девяти"
+            | "десяти"
+    ) && !amount
+        .parse::<u16>()
+        .is_ok_and(|n| n >= 2 && n.to_string() == amount)
+    {
+        return None;
+    }
+    let noun = if amount.ends_with('1') && !amount.ends_with("11") {
+        source
+    } else {
+        plural
+    };
+    Some(format!(
+        "Сколько {unit} в {amount} {noun}? Назови только число."
+    ))
+}
+
+fn append_history(messages: &mut Vec<Message>, history: &[Message]) {
+    let mut remaining = 3000;
+    let mut recent = Vec::new();
+    for pair in history.rchunks_exact(2).take(3) {
+        let size = pair[0].content.len() + pair[1].content.len();
+        if size > remaining {
+            // Keep the latest topic. Use older excerpts only if at least half the turn fits.
+            if recent.is_empty() || (remaining >= MAX_PROMPT / 2 && size <= 2 * remaining) {
+                let limit = MAX_PROMPT.min(remaining - pair[1].content.len().min(remaining / 2));
+                let question = bounded_history_text(&pair[0].content, limit);
+                let answer = bounded_history_text(&pair[1].content, remaining - question.len());
+                messages.push(Message {
+                    role: pair[0].role,
+                    content: question,
+                });
+                messages.push(Message {
+                    role: pair[1].role,
+                    content: answer,
+                });
+            }
+            break;
+        }
+        remaining -= size;
+        recent.push(pair);
+    }
+    messages.extend(recent.into_iter().rev().flatten().cloned());
+}
+
 impl Engine {
     pub async fn start(executable: &Path, model: &Path, backend: Backend) -> Result<Self> {
         Self::start_with(executable, model, backend, EngineSettings::default()).await
@@ -302,21 +414,12 @@ impl Engine {
         }
         let mut messages = vec![Message {
             role: "system",
-            content: "Ты Лекс. Отвечай по-русски, естественно и по существу. Строго соблюдай запрошенный формат и точное число предложений или пунктов. Если просят три предложения, дай ровно три коротких предложения без вводной фразы. Без указания длины отвечай кратко. По просьбе придумать что-либо создай вымышленный пример. Не выдавай выдумку за факт. Не утверждай, что выполнил действие или проверил интернет. Если не знаешь фактического ответа, скажи об этом. При уточнении продолжай тему предыдущего обмена. Учитывай очевидные ошибки распознавания речи.".into(),
+            content: "Ты Лекс. Отвечай по-русски, естественно и по существу. Строго соблюдай запрошенный формат и точное число предложений или пунктов. Если просят три предложения, дай ровно три коротких предложения без вводной фразы. Если просят только слово, число или название, выведи лишь само значение без пояснений и вводных слов. Без указания длины отвечай кратко. По просьбе придумать что-либо создай вымышленный пример. Не выдавай выдумку за факт. Не утверждай, что выполнил действие или проверил интернет. Если не знаешь фактического ответа, скажи «Не знаю» один раз, без повторов и догадок. При уточнении продолжай тему предыдущего обмена. Учитывай очевидные ошибки распознавания речи.".into(),
         }];
-        let mut bytes = 0;
-        let mut recent = Vec::new();
-        for pair in history.rchunks_exact(2).take(3) {
-            bytes += pair.iter().map(|m| m.content.len()).sum::<usize>();
-            if bytes > 3000 {
-                break;
-            }
-            recent.push(pair);
-        }
-        messages.extend(recent.into_iter().rev().flatten().cloned());
+        append_history(&mut messages, history);
         messages.push(Message {
             role: "user",
-            content: prompt.to_owned(),
+            content: time_followup(history, prompt).unwrap_or_else(|| prompt.to_owned()),
         });
         let body = serde_json::to_vec(&json!({
             "model":"local", "messages":messages, "stream":true, "max_tokens":max_tokens,
@@ -618,6 +721,150 @@ impl Drop for Job {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn time_followups_keep_the_quantity_and_require_the_previous_units() {
+        let history = [
+            Message {
+                role: "user",
+                content: "Сколько секунд в минуте?".into(),
+            },
+            Message {
+                role: "assistant",
+                content: "60".into(),
+            },
+        ];
+        assert_eq!(
+            time_followup(&history, "А 12? Только число.").unwrap(),
+            "Сколько секунд в 12 минутах? Назови только число."
+        );
+        assert_eq!(
+            time_followup(&history, "А в пяти? Только число.").unwrap(),
+            "Сколько секунд в пяти минутах? Назови только число."
+        );
+        for n in ["трех", "трёх", "четырех", "четырёх"] {
+            assert_eq!(
+                time_followup(&history, &format!("А в {n}? Только число.")).unwrap(),
+                format!("Сколько секунд в {n} минутах? Назови только число.")
+            );
+        }
+        for query in [
+            "А 2? Только название.",
+            "А 2.5? Только число.",
+            "От пяти. Назови только число.",
+            "От двух до пяти. Назови только число.",
+            "А не 2? Только число.",
+            "А 2 или 4? Только число.",
+            "А 2? Только число. Открой почту.",
+            "А в двух часах? Только число.",
+        ] {
+            assert!(time_followup(&history, query).is_none(), "{query}");
+        }
+        for (n, noun) in [("21", "минуте"), ("111", "минутах")] {
+            assert_eq!(
+                time_followup(&history, &format!("А {n}? Только число.")).unwrap(),
+                format!("Сколько секунд в {n} {noun}? Назови только число.")
+            );
+        }
+        let mut days = history.clone();
+        days[0].content = "Сколько часов в сутках?".into();
+        days[1].content = "В сутках 24 часа.".into();
+        for (short, n) in [("От двух", "двух"), ("А 2", "2")] {
+            assert_eq!(
+                time_followup(&days, &format!("{short}. Назови только число.")).unwrap(),
+                format!("Сколько часов в {n} сутках? Назови только число.")
+            );
+        }
+        let query = "А 2? Только число.";
+        assert!(time_followup(&[], query).is_none());
+        let mut changed = history.clone();
+        changed[0].content = "Сколько дней в месяце?".into();
+        assert!(time_followup(&changed, query).is_none());
+        assert!(time_followup(&[history, changed].concat(), query).is_none());
+    }
+
+    #[test]
+    fn newest_turn_keeps_both_ends_without_reviving_an_older_topic() {
+        let history = [
+            Message {
+                role: "user",
+                content: "Старая тема".into(),
+            },
+            Message {
+                role: "assistant",
+                content: "Старый ответ".into(),
+            },
+            Message {
+                role: "user",
+                content: format!("Тема {} только про море", "🌊".repeat(600)),
+            },
+            Message {
+                role: "assistant",
+                content: format!("Корабль {} позывной Орбита", "ю".repeat(1700)),
+            },
+        ];
+        let mut out = Vec::new();
+        append_history(&mut out, &history);
+        assert_eq!(out.len(), 2);
+        let q = &out[0].content;
+        let a = &out[1].content;
+        assert!(q.starts_with("Тема") && q.ends_with("только про море"));
+        assert!(a.starts_with("Корабль") && a.ends_with("позывной Орбита"));
+        assert_eq!((out[0].role, out[1].role), ("user", "assistant"));
+        assert!(q.len() <= MAX_PROMPT && q.len() + a.len() <= 3000);
+        assert!(history[3].content.len() > 3000);
+    }
+
+    #[test]
+    fn partially_fitting_oldest_pair_stays_before_complete_recent_turns() {
+        let mut history = Vec::new();
+        for topic in ["Лес", "Город", "Остров"] {
+            history.push(Message {
+                role: "user",
+                content: format!("{topic} {} кратко", "я".repeat(510)),
+            });
+            history.push(Message {
+                role: "assistant",
+                content: topic.into(),
+            });
+        }
+        let mut out = Vec::new();
+        append_history(&mut out, &history);
+        assert_eq!(out.len(), 6);
+        assert!(out[0].content.starts_with("Лес") && out[0].content.ends_with("кратко"));
+        assert_eq!(out[1].content, "Лес");
+        assert!(out.iter().map(|m| m.content.len()).sum::<usize>() <= 3000);
+        for (kept, original) in out[2..].iter().zip(&history[2..]) {
+            assert_eq!(kept.content, original.content);
+        }
+    }
+
+    #[test]
+    fn a_full_history_budget_keeps_the_latest_pair_intact() {
+        let history = [
+            Message {
+                role: "user",
+                content: "Старая тема".into(),
+            },
+            Message {
+                role: "assistant",
+                content: "Старый ответ".into(),
+            },
+            Message {
+                role: "user",
+                content: "я".repeat(600),
+            },
+            Message {
+                role: "assistant",
+                content: "ю".repeat(900),
+            },
+        ];
+        let mut out = Vec::new();
+        append_history(&mut out, &history);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].content, history[2].content);
+        assert_eq!(out[1].content, history[3].content);
+    }
+
     #[test]
     fn extracts_visible_text_and_ignores_reasoning() {
         assert!(matches!(

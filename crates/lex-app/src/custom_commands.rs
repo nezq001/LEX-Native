@@ -203,10 +203,47 @@ impl Library {
             .find(|entry| entry.kind == Kind::Alias && entry.phrases().any(|phrase| phrase == name))
     }
 
+    // The decoder only needs trigger phrases, never the actions or their contents.
+    pub fn command_matcher(&self, include_aliases: bool) -> impl Fn(&str) -> bool + Send + 'static {
+        let phrases: HashSet<_> = self
+            .entries
+            .iter()
+            .filter(|entry| include_aliases || entry.kind != Kind::Alias)
+            .flat_map(Entry::phrases)
+            .collect();
+        move |text| !phrases.is_empty() && phrases.contains(&key(text))
+    }
+
     pub fn command(&self, text: &str) -> Option<&Entry> {
         let text = key(text);
         self.entries
             .iter()
             .find(|entry| entry.kind != Kind::Alias && entry.phrases().any(|phrase| phrase == text))
     }
+}
+
+#[test]
+fn decoder_matches_commands_and_scenarios_but_not_aliases() {
+    let library = Library {
+        entries: [
+            (Kind::Command, "Про лёд; ещё"),
+            (Kind::Alias, "игра"),
+            (Kind::Scenario, "Сценарий"),
+        ]
+        .into_iter()
+        .map(|(kind, phrases)| Entry {
+            title: String::new(),
+            phrases: phrases.into(),
+            kind,
+            content: String::new(),
+        })
+        .collect(),
+    };
+    let matches = library.command_matcher(false);
+    assert!(library.command_matcher(true)("игра"));
+    for phrase in ["про ЛЕД!", "Ещё", "игра", "сценарий", "лёд", ""] {
+        assert_eq!(matches(phrase), library.command(phrase).is_some());
+    }
+    drop(library);
+    assert!(matches("про лёд"));
 }

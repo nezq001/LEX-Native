@@ -714,6 +714,9 @@ impl Models {
         text: String,
         input_tail_ms: u64,
     ) -> AudioResult<()> {
+        if let Some(answer) = self.actions.app_explanation(&text, chat.has_context()) {
+            return chat.reply_to_question(text, answer);
+        }
         self.execution.submit(Request {
             selection: None,
             writing_target: None,
@@ -1825,7 +1828,10 @@ impl InputLoop {
                                         .workspace
                                         .publish(&format!("Ошибка запроса: {error}"));
                                 } else {
-                                    models.workspace.begin(text, models.execution.has_pending());
+                                    models.workspace.begin(
+                                        text,
+                                        models.execution.has_pending() || chat.answering_question(),
+                                    );
                                 }
                             }
                             workspace::Input::New => {
@@ -2274,8 +2280,7 @@ impl InputLoop {
                     chat.set_voice(false);
                     models.recent_command = None;
                     // Never dispatch deferred desktop actions against a potentially different foreground app.
-                    let clock =
-                        crate::actions::asks_local_time(&crate::custom_commands::key(&text));
+                    let clock = models.actions.can_answer_time(&text);
                     if clock {
                         chat.reply_outcome(crate::actions::local_time(), VoiceState::Success)?;
                     } else {
@@ -2502,10 +2507,7 @@ impl InputLoop {
         )?;
         let pcm = self.audio.take_recording();
         // A complete Vosk time query needs no second transcription or model load.
-        if mode == VoiceMode::Command
-            && crate::actions::asks_local_time(&text)
-            && models.actions.custom.command(&text).is_none()
-        {
+        if mode == VoiceMode::Command && models.actions.can_answer_spoken_time(&text) {
             crate::cues::Cue::Accepted.play();
             return self.submit_recognition(chat, trace, models, mode, source, text, 0);
         }
@@ -2565,7 +2567,10 @@ impl InputLoop {
                 mode,
             },
             models.local.parakeet().cloned(),
-            |query| models.actions.custom.command(query).is_some(),
+            models.actions.custom.command_matcher(
+                mode == VoiceMode::Command
+                    && matches!(source, InputSource::RightAlt | InputSource::Capsule),
+            ),
             |text| models.actions.whisper_app_prompt(text),
         )?
         else {
@@ -2589,9 +2594,10 @@ impl InputLoop {
         trace: &mut Trace,
         models: &mut Models,
     ) -> AudioResult<()> {
-        let Some(completion) = self.audio.poll().await else {
+        let Some(mut completion) = self.audio.poll().await else {
             return Ok(());
         };
+        completion.check_app_request(&models.actions);
         let active = completion.metadata;
         if let Some(rejection) = completion.rejection {
             trace.event(json!({
@@ -2599,6 +2605,21 @@ impl InputLoop {
                 "source": active.source.label(),
                 "reason": rejection.label(),
             }))?;
+            // An explicit rejection must not start the empty-result listening window.
+            if active.wake_check || active.source == InputSource::Wake {
+                return self.reject_wake(chat);
+            }
+            if matches!(active.source, InputSource::RightAlt | InputSource::Capsule) {
+                self.clear_input();
+                chat.transcript("");
+                let message = "Не удалось точно распознать команду. Повторите действие и название приложения.";
+                if !chat.is_active() {
+                    chat.set_visual_state(VoiceState::Idle)?;
+                    chat.show_outcome(VoiceState::Error, message);
+                }
+                models.feedback.set(message);
+                return Ok(());
+            }
         }
         let result = completion.result;
         let text = match result {
@@ -2621,9 +2642,7 @@ impl InputLoop {
                         self.audio.set_wake_prefix(active.wake_prefix);
                         return self.resume_wake(chat, trace, true);
                     }
-                    self.audio.clear_backlog();
-                    chat.set_visual_state(VoiceState::Idle)?;
-                    return Ok(());
+                    return self.reject_wake(chat);
                 };
                 normalize_voice_text(command)
             }
@@ -2673,19 +2692,26 @@ impl InputLoop {
         )
     }
 
+    fn reject_wake(&mut self, chat: &mut Chat<'_>) -> AudioResult<()> {
+        self.targets = InputTargets::default();
+        self.audio.clear_backlog();
+        chat.set_visual_state(VoiceState::Idle)
+    }
+
     fn resume_wake(
         &mut self,
         chat: &mut Chat<'_>,
         trace: &mut Trace,
         provisional: bool,
     ) -> AudioResult<()> {
+        let signal_wake = self.audio.ready_for_wake_command(provisional);
         let backlog = self.audio.take_backlog();
         trace.event(json!({"event":"wake_followup","buffered_frames":backlog.len(),"provisional":provisional}))?;
         self.audio.prepare_followup(provisional);
         self.input = Input::Followup(Instant::now() + FOLLOWUP);
         chat.set_visual_state(VoiceState::Listening)?;
         self.replay_backlog = backlog;
-        if !provisional && self.replay_backlog.is_empty() && !self.audio.busy() {
+        if signal_wake {
             crate::cues::Cue::Wake.play();
         }
         Ok(())
@@ -3146,21 +3172,22 @@ impl InputLoop {
                 if self.targets.screen.is_none() && self.targets.window.is_none() {
                     self.targets = InputTargets::capture();
                 }
-                if !preview_only
-                    && command_offset.is_some()
-                    && models.actions.custom.command(&text).is_none()
+                let confirmed_command = !preview_only && command_offset.is_some();
+                if confirmed_command
+                    && command_reused
+                    && models.actions.can_answer_spoken_time(&text)
                 {
-                    if crate::actions::asks_local_time(&text) && command_reused {
-                        return self.submit_recognition(
-                            chat,
-                            trace,
-                            models,
-                            VoiceMode::Command,
-                            InputSource::Wake,
-                            text,
-                            vad_tail_ms,
-                        );
-                    }
+                    return self.submit_recognition(
+                        chat,
+                        trace,
+                        models,
+                        VoiceMode::Command,
+                        InputSource::Wake,
+                        text,
+                        vad_tail_ms,
+                    );
+                }
+                if confirmed_command && models.actions.custom.command(&text).is_none() {
                     if let Some(command) = crate::cursor::confirmed_wake_command(&text) {
                         if models.actions.custom.command(&command).is_none() {
                             trace.event(json!({"event":"cursor_command_acoustic"}))?;
@@ -3205,9 +3232,7 @@ impl InputLoop {
                         vad_tail_ms,
                     );
                 }
-                if !preview_only && !text.is_empty() {
-                    crate::cues::Cue::Wake.play();
-                }
+                // A joined command gets Accepted only after the name is verified.
                 if self.start_recognition(
                     chat,
                     trace,
@@ -3228,9 +3253,7 @@ impl InputLoop {
                     return chat.set_visual_state(VoiceState::Idle);
                 }
                 if text.is_empty() {
-                    crate::cues::Cue::Wake.play();
-                    self.input = Input::Followup(Instant::now() + FOLLOWUP);
-                    chat.set_visual_state(VoiceState::Listening)?;
+                    return self.resume_wake(chat, trace, false);
                 } else {
                     self.submit_recognition(
                         chat,

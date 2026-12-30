@@ -386,7 +386,28 @@ impl<'a> Chat<'a> {
         self.reply_outcome(text, VoiceState::Idle)
     }
 
+    pub(crate) fn has_context(&self) -> bool {
+        !self.context.messages().is_empty()
+    }
+
+    pub(crate) fn answering_question(&self) -> bool {
+        self.turn.as_ref().is_some_and(|turn| turn.prompt.is_some())
+    }
+
+    pub(crate) fn reply_to_question(&mut self, prompt: String, text: String) -> AudioResult<()> {
+        self.begin_reply(text, VoiceState::Idle, Some(prompt))
+    }
+
     pub(crate) fn reply_outcome(&mut self, text: String, outcome: VoiceState) -> AudioResult<()> {
+        self.begin_reply(text, outcome, None)
+    }
+
+    fn begin_reply(
+        &mut self,
+        text: String,
+        outcome: VoiceState,
+        prompt: Option<String>,
+    ) -> AudioResult<()> {
         if self.turn.is_some() {
             return Err(io::Error::other("previous turn still active").into());
         }
@@ -401,7 +422,7 @@ impl<'a> Chat<'a> {
         self.sequence += 1;
         self.turn = Some(Turn {
             id: self.sequence,
-            prompt: None,
+            prompt,
             outcome,
             started,
             generation: None,
@@ -724,6 +745,27 @@ async fn replay_interruption(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn local_explanation_keeps_only_the_finished_dialogue() -> AudioResult<()> {
+        let mut chat = Chat::new(None);
+        let question = "Что значит закрыть ДС?";
+        chat.reply_to_question(question.into(), "Отменённый ответ".into())?;
+        assert!(chat.answering_question());
+        chat.interrupt(VoiceState::Idle).await?;
+        assert!(chat.context.messages().is_empty());
+        chat.reply_to_question(question.into(), "Закрыть окна Discord.".into())?;
+        chat.tick()?;
+        assert!(!chat.answering_question());
+        assert!(chat.has_context());
+        assert_eq!(chat.context.messages()[0].content, question);
+        assert_eq!(chat.context.messages()[1].content, "Закрыть окна Discord.");
+        chat.reply("Готово".into())?;
+        assert!(!chat.answering_question());
+        chat.tick()?;
+        assert_eq!(chat.context.messages().len(), 2);
+        Ok(())
+    }
 
     #[tokio::test]
     async fn interrupted_turn_cannot_authorize_stop_for_the_next_reply() -> AudioResult<()> {

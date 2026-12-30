@@ -33,10 +33,99 @@ fn metadata() -> Metadata {
         engine: "parakeet-int8",
         source: InputSource::RightAlt,
         tail: 23,
+        app_preview: None,
         wake_check: false,
         wake_prefix: Vec::new(),
         mode: VoiceMode::Command,
     }
+}
+
+#[test]
+fn lost_question_or_negation_cannot_become_an_app_command() {
+    let profile = crate::test_profile::TestProfile::new();
+    let actions = crate::actions::Actions::open(profile.path()).unwrap();
+    for (source, wake_check, preview, heard) in [
+        (
+            InputSource::RightAlt,
+            false,
+            "что означает команда закрыть стим",
+            "Закрыть Стим.",
+        ),
+        (
+            InputSource::RightAlt,
+            false,
+            "то означает открыть телеграмм",
+            "Открыть Телеграм.",
+        ),
+        (
+            InputSource::Wake,
+            true,
+            "то означает команда закрытием",
+            "Лекс, закрыть Стим.",
+        ),
+        (InputSource::Capsule, false, "ты такое тим", "Открыть Стим."),
+        (
+            InputSource::Capsule,
+            false,
+            "что такое открыть стим",
+            "Открыть Стим.",
+        ),
+        (
+            InputSource::Wake,
+            true,
+            "что значит закрыть стим",
+            "Лекс, закрыть Стим.",
+        ),
+        (
+            InputSource::Wake,
+            false,
+            "почему закрыть стим",
+            "Закрыть Стим.",
+        ),
+        (
+            InputSource::VoiceSession,
+            false,
+            "лекс не закрывай стим",
+            "Лекс, закрой Стим.",
+        ),
+    ] {
+        let mut done = Completion {
+            metadata: Metadata {
+                source,
+                wake_check,
+                app_preview: decoder::app_preview(VoiceMode::Command, source, preview),
+                ..metadata()
+            },
+            result: Ok((heard.into(), false)),
+            rejection: None,
+        };
+        done.check_app_request(&actions);
+        assert_eq!(
+            done.rejection,
+            Some(Rejection::UncorroboratedCommand),
+            "{preview}"
+        );
+        assert_eq!(done.result, Ok((String::new(), false)));
+        for safe in [
+            "Что означает команда закрыть Стим?",
+            "Лекс, почему закрыть Стим?",
+        ] {
+            done.result = Ok((safe.to_string(), false));
+            done.rejection = None;
+            done.check_app_request(&actions);
+            assert_eq!(done.rejection, None);
+            assert_eq!(done.result, Ok((safe.to_string(), false)));
+        }
+    }
+    assert!(
+        decoder::app_preview(VoiceMode::Command, InputSource::Wake, "лекс закрой стим").is_none()
+    );
+    assert!(decoder::app_preview(
+        VoiceMode::Dictate,
+        InputSource::RightAlt,
+        "не закрывай стим"
+    )
+    .is_none());
 }
 
 #[test]
@@ -51,6 +140,32 @@ fn partial_frame_is_recorded_once_then_zero_padded() {
     assert!(buffers.pcm[4..].iter().all(|v| *v == 0));
     assert!(!buffers.pad_partial());
     assert_eq!(buffers.recorded.len(), 4);
+}
+
+#[tokio::test]
+async fn wake_cue_waits_for_confirmation_but_ignores_buffered_silence() {
+    let mut service = Service::text_only("assets".into(), "runtime".into());
+    assert!(service.ready_for_wake_command(false));
+    service.recognizer.active = Some(Active {
+        task: Task::new(tokio::spawn(std::future::pending())),
+        metadata: metadata(),
+    });
+    assert!(!service.ready_for_wake_command(false));
+    service.recognizer.cancel();
+
+    let now = Instant::now();
+    for sample in [0, 15, -15] {
+        service.set_frame([sample; FRAME]);
+        service.buffer_wake(now);
+    }
+    assert!(!service.ready_for_wake_command(true));
+    assert!(service.ready_for_wake_command(false));
+    service.set_frame([1000; FRAME]);
+    service.buffer_wake(now);
+    service.set_frame([0; FRAME]);
+    service.buffer_wake(now);
+    assert!(!service.ready_for_wake_command(false));
+    assert_eq!(service.take_backlog().len(), 5);
 }
 
 #[test]
@@ -774,5 +889,190 @@ async fn windows_cursor_uses_bounded_russian_retry() {
             "CURSOR_BOUNDED_RUSSIAN fixture={file} elapsed_ms={}",
             start.elapsed().as_millis()
         );
+    }
+}
+
+async fn asr_directory_with(file: &str) -> PathBuf {
+    let prefix = format!("lex-asr-{}-", std::process::id());
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(entry) = std::fs::read_dir(std::env::temp_dir())
+                .unwrap()
+                .flatten()
+                .find(|e| {
+                    e.file_name().to_string_lossy().starts_with(&prefix)
+                        && e.path().join(file).is_file()
+                })
+            {
+                break entry.path();
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+#[ignore = "requires Whisper and isolated 16 kHz mono ocean.wav and clock.wav (Который час)"]
+async fn windows_whisper_cancel_releases_audio_and_allows_restart() {
+    let assets = PathBuf::from(std::env::var_os("LEX_MODEL_TEST_ASSETS").unwrap());
+    let fixtures = PathBuf::from(std::env::var_os("LEX_VOICE_TEST_FIXTURES").unwrap());
+
+    let mut recognizer = Recognizer::new(assets.clone(), assets.join("runtime"));
+    let request = |file: &str, fallback| RecognitionRequest {
+        engine: lex_audio::asr::Engine::Whisper,
+        pcm: lex_audio::speech::wave_frames(&fixtures.join(file))
+            .unwrap()
+            .into_iter()
+            .flatten()
+            .collect(),
+        fallback,
+        source: InputSource::Wake,
+        tail: 0,
+        wake_check: false,
+        confirmed_wake: false,
+        command_offset: None,
+        explorer_followup: false,
+        mode: VoiceMode::Command,
+    };
+    // No preview forces the slower multilingual pass. Wait for its private scratch file.
+    recognizer
+        .start(
+            request("ocean.wav", ""),
+            None,
+            None,
+            |_| false,
+            |_| "Лекс.".into(),
+        )
+        .unwrap()
+        .unwrap();
+    let dir = asr_directory_with("engine.log").await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(dir.join("audio.wav").is_file() && recognizer.poll().await.is_none());
+    recognizer.cancel();
+    recognizer
+        .start(
+            request("clock.wav", "который час"),
+            None,
+            None,
+            |_| false,
+            |_| "Лекс.".into(),
+        )
+        .unwrap()
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while dir.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("cancelled decoder did not release its files");
+    let done = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            if let Some(done) = recognizer.poll().await {
+                break done;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(crate::actions::asks_local_time(&done.result.unwrap().0));
+    assert!(!recognizer.busy());
+}
+
+#[tokio::test]
+#[ignore = "requires Parakeet, Whisper and isolated 16 kHz mono time.wav saying Скажи время"]
+async fn windows_wake_followup_recovers_after_parakeet_cancel() {
+    let assets = PathBuf::from(std::env::var_os("LEX_MODEL_TEST_ASSETS").unwrap());
+    let runtime = assets.join("runtime");
+    let fixtures = PathBuf::from(std::env::var_os("LEX_VOICE_TEST_FIXTURES").unwrap());
+    let pcm: Vec<i16> = lex_audio::speech::wave_frames(&fixtures.join("time.wav"))
+        .unwrap()
+        .into_iter()
+        .flatten()
+        .collect();
+    let worker = Worker::start(&runtime, &assets).unwrap();
+    let start = Instant::now();
+    while worker.status().is_none() {
+        assert!(start.elapsed() < Duration::from_secs(30));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    println!("WARM {:?}", worker.status().unwrap().unwrap());
+    let cancel = Arc::new(AtomicBool::new(false));
+    let flag = cancel.clone();
+    let running = worker.clone();
+    let long = pcm.repeat(5);
+    let start = Instant::now();
+    let bytes = long.len() as u64 * 2;
+    let job = tokio::task::spawn_blocking(move || running.recognize_cancellable(long, flag));
+    let dir = asr_directory_with("audio.wav").await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while std::fs::metadata(dir.join("audio.wav")).unwrap().len() < bytes {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    println!("TRANSFER ms={}", start.elapsed().as_millis());
+    tokio::time::sleep(Duration::from_millis(85)).await;
+    assert!(!job.is_finished());
+    cancel.store(true, Ordering::Release);
+    let err = job.await.unwrap().unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::Interrupted);
+    assert!(!dir.exists());
+    assert!(worker.can_recognize());
+    assert!(matches!(worker.status(), Some(Err(_))));
+    let mut recognizer = Recognizer::new(assets, runtime);
+    // Extra trailing silence must not disable confirmation of a short question.
+    assert!(pcm.len() <= 4 * 16000);
+    let mut padded = pcm.clone();
+    padded.resize(4 * 16000 + 2 * FRAME, 0);
+    for pcm in [pcm, padded] {
+        let request = RecognitionRequest {
+            engine: lex_audio::asr::Engine::Whisper,
+            pcm,
+            fallback: "каждая время",
+            source: InputSource::Wake,
+            tail: 0,
+            wake_check: false,
+            confirmed_wake: false,
+            command_offset: None,
+            explorer_followup: false,
+            mode: VoiceMode::Command,
+        };
+        let start = Instant::now();
+        recognizer
+            .start(
+                request,
+                None,
+                Some(worker.clone()),
+                |_| false,
+                |_| "Лекс.".into(),
+            )
+            .unwrap()
+            .unwrap();
+        let done = tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                if let Some(done) = recognizer.poll().await {
+                    break done;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let text = done.result.unwrap().0;
+        println!(
+            "RESTART ms={} status={:?} text={text:?}",
+            start.elapsed().as_millis(),
+            worker.status()
+        );
+        assert!(
+            matches!(worker.status(), Some(Ok(_))),
+            "warm recognition was lost after cancellation"
+        );
+        assert!(crate::actions::asks_local_time(&text));
     }
 }

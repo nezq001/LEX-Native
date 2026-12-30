@@ -43,10 +43,20 @@ impl Drop for Lifetime {
     }
 }
 
+type Warmup = Option<io::Result<u64>>;
+
+fn can_attempt(status: &Warmup) -> bool {
+    match status {
+        Some(Ok(_)) => true,
+        Some(Err(error)) => error.kind() == io::ErrorKind::Interrupted,
+        None => false,
+    }
+}
+
 #[derive(Clone)]
 pub struct Worker {
     queue: mpsc::SyncSender<Request>,
-    status: Arc<Mutex<Option<Result<u64, String>>>>,
+    status: Arc<Mutex<Warmup>>,
     _lifetime: Arc<Lifetime>,
     startup_cancel: Arc<AtomicBool>,
 }
@@ -88,7 +98,8 @@ impl Worker {
                     &stopped,
                     Instant::now() + TIMEOUT,
                     &state,
-                );
+                )
+                .ok();
                 while !stopped.load(Ordering::Acquire) {
                     let request = match requests.recv_timeout(POLL) {
                         Ok(request) => request,
@@ -105,8 +116,9 @@ impl Worker {
                     {
                         process = None;
                     }
-                    if process.is_none() {
-                        process = load(
+                    let active = match &mut process {
+                        Some(active) => active,
+                        None => match load(
                             &executable,
                             &runtime,
                             &assets,
@@ -114,24 +126,26 @@ impl Worker {
                             &stopped,
                             request.deadline,
                             &state,
-                        );
-                    }
-                    let result = match process.as_mut() {
-                        Some(process) => process.recognize(
-                            &request.path,
-                            &request.cancelled,
-                            &stopped,
-                            request.deadline,
-                        ),
-                        None => Err(io::Error::other(
-                            "Parakeet worker could not start; retry after repairing resources",
-                        )),
+                        ) {
+                            Ok(child) => process.insert(child),
+                            Err(error) => {
+                                // A late cancellation must not replace the recorded startup failure.
+                                let _ = request.reply.send(Err(error));
+                                continue;
+                            }
+                        },
                     };
+                    let result = active.recognize(
+                        &request.path,
+                        &request.cancelled,
+                        &stopped,
+                        request.deadline,
+                    );
                     if let Err(error) = &result {
                         // Kill/reap before releasing the caller or permitting another request.
                         drop(process.take());
                         if let Ok(mut status) = state.lock() {
-                            *status = Some(Err(error.to_string()));
+                            *status = Some(Err(io::Error::new(error.kind(), error.to_string())));
                         }
                     }
                     let _ = request.reply.send(result);
@@ -146,7 +160,15 @@ impl Worker {
         })
     }
     pub fn status(&self) -> Option<Result<u64, String>> {
-        self.status.lock().ok()?.clone()
+        self.status
+            .lock()
+            .ok()?
+            .as_ref()
+            .map(|status| status.as_ref().copied().map_err(ToString::to_string))
+    }
+    /// A cancelled child is reloaded on demand. Real failures keep the fallback.
+    pub fn can_recognize(&self) -> bool {
+        self.status.lock().is_ok_and(|status| can_attempt(&status))
     }
     pub fn recognize(&self, pcm: Vec<i16>) -> io::Result<String> {
         self.recognize_cancellable(pcm, Arc::new(AtomicBool::new(false)))
@@ -260,8 +282,8 @@ fn load(
     cancel: &AtomicBool,
     stop: &AtomicBool,
     deadline: Instant,
-    state: &Mutex<Option<Result<u64, String>>>,
-) -> Option<Process> {
+    state: &Mutex<Warmup>,
+) -> io::Result<Process> {
     if let Ok(mut status) = state.lock() {
         *status = None;
     }
@@ -272,10 +294,19 @@ fn load(
             result
                 .as_ref()
                 .map(|_| at.elapsed().as_millis() as u64)
-                .map_err(ToString::to_string),
+                .map_err(|error| io::Error::new(error.kind(), error.to_string())),
         );
     }
-    result.ok()
+    result.map_err(|error| {
+        if error.kind() == io::ErrorKind::Interrupted {
+            error
+        } else {
+            io::Error::new(
+                error.kind(),
+                "Parakeet worker could not start; retry after repairing resources",
+            )
+        }
+    })
 }
 struct Process {
     child: Child,
@@ -454,7 +485,7 @@ fn write_pcm(path: &Path, pcm: &[i16]) -> io::Result<std::fs::File> {
         .custom_flags(0x04000000)
         .open(path)?;
     let mut writer = hound::WavWriter::new(
-        &mut file,
+        io::BufWriter::new(&mut file),
         hound::WavSpec {
             channels: 1,
             sample_rate: 16000,
@@ -528,6 +559,37 @@ pub(crate) fn watch_parent(parent: u32) -> io::Result<()> {
 mod tests {
     use super::*;
     #[test]
+    fn optional_recognition_retries_cancellation_but_not_failed_models() {
+        assert!(can_attempt(&Some(Ok(0))));
+        assert!(can_attempt(&Some(Err(cancelled()))));
+        assert!(!can_attempt(&None));
+        for kind in [
+            io::ErrorKind::TimedOut,
+            io::ErrorKind::NotFound,
+            io::ErrorKind::BrokenPipe,
+            io::ErrorKind::InvalidData,
+        ] {
+            assert!(!can_attempt(&Some(Err(kind.into()))));
+        }
+    }
+
+    #[test]
+    fn only_cancellation_during_startup_allows_retry() {
+        let status = Mutex::new(None);
+        let cancel = AtomicBool::new(false);
+        let stop = AtomicBool::new(false);
+        let missing = Path::new("missing-worker");
+        let start = |deadline| load(missing, missing, missing, &cancel, &stop, deadline, &status);
+        let expired = start(Instant::now());
+        cancel.store(true, Ordering::Release);
+        assert!(matches!(expired, Err(err) if err.kind() == io::ErrorKind::TimedOut));
+        assert!(!can_attempt(&status.lock().unwrap()));
+        let interrupted = start(Instant::now() + TIMEOUT);
+        assert!(matches!(interrupted, Err(err) if err.kind() == io::ErrorKind::Interrupted));
+        assert!(can_attempt(&status.lock().unwrap()));
+    }
+
+    #[test]
     fn timeout_does_not_become_user_cancellation_or_disable_whisper_fallback() {
         let (send, rx) = mpsc::channel();
         send.send(Err(io::Error::new(io::ErrorKind::TimedOut, "expired")))
@@ -573,7 +635,7 @@ mod tests {
     fn audio_transfer_file_is_readable_then_deleted_when_owner_closes() {
         let scratch = crate::asr::Scratch::new().unwrap();
         let path = scratch.0.join("audio.wav");
-        let pcm = [3000i16, -12000, 0, 18];
+        let pcm = [3000i16, -12000, 0, 18].repeat(4097);
         let owner = write_pcm(&path, &pcm).unwrap();
         assert_eq!(read_pcm(&path).unwrap(), pcm);
         drop(owner);

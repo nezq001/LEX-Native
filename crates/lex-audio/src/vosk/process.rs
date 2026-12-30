@@ -27,14 +27,34 @@ pub(crate) enum Phase {
 }
 #[derive(Serialize, Deserialize)]
 enum Request {
-    Create { id: u64, wake: bool },
-    CheckWake { pcm: Vec<i16> },
+    Create {
+        id: u64,
+        wake: bool,
+    },
+    CheckWake {
+        pcm: Vec<i16>,
+        #[serde(default)]
+        after_ms: u64,
+    },
     PrepareAlignment,
-    AlignWords { pcm: Vec<i16>, words: Vec<String> },
-    Accept { id: u64, pcm: Vec<i16> },
-    Read { id: u64, phase: Phase },
-    Reset { id: u64 },
-    Free { id: u64 },
+    AlignWords {
+        pcm: Vec<i16>,
+        words: Vec<String>,
+    },
+    Accept {
+        id: u64,
+        pcm: Vec<i16>,
+    },
+    Read {
+        id: u64,
+        phase: Phase,
+    },
+    Reset {
+        id: u64,
+    },
+    Free {
+        id: u64,
+    },
 }
 #[derive(Serialize, Deserialize)]
 enum Reply {
@@ -289,8 +309,11 @@ impl Session {
         }
         Ok(result?)
     }
-    pub fn confusable_wake(&self, pcm: &[i16]) -> AudioResult<bool> {
-        match self.call(&Request::CheckWake { pcm: pcm.to_vec() })? {
+    pub fn confusable_wake(&self, pcm: &[i16], after_ms: u64) -> AudioResult<bool> {
+        match self.call(&Request::CheckWake {
+            pcm: pcm.to_vec(),
+            after_ms,
+        })? {
             Reply::ConfusableWake(result) => Ok(result),
             _ => Err(io::Error::other("invalid Vosk wake verification reply").into()),
         }
@@ -396,11 +419,13 @@ pub fn run_worker(dll: &Path, model: &Path, parent: u32) -> AudioResult<()> {
                 decoders.insert(id, decoder);
                 Ok(Reply::Done)
             }
-            Request::CheckWake { pcm } => {
+            Request::CheckWake { pcm, after_ms } => {
                 if pcm.is_empty() || pcm.len() > 2 * 16000 {
                     return Err(io::Error::other("invalid Vosk wake verification length").into());
                 }
-                Ok(Reply::ConfusableWake(model.confusable_wake(&pcm)?))
+                Ok(Reply::ConfusableWake(
+                    model.confusable_wake(&pcm, after_ms)?,
+                ))
             }
             Request::PrepareAlignment => Ok(Reply::Done),
             Request::AlignWords { pcm, words } => {

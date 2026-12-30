@@ -131,12 +131,13 @@ impl Vosk {
         self.wake_grammar(r#"["лекс", "[unk]", "алексей", "алекс"]"#)
     }
 
-    pub(crate) fn confusable_wake(&self, pcm: &[i16]) -> AudioResult<bool> {
-        let mut decoder =
-            self.wake_grammar(r#"["лекс", "[unk]", "алексей", "алекс", "лет", "лец"]"#)?;
+    pub(crate) fn confusable_wake(&self, pcm: &[i16], after_ms: u64) -> AudioResult<bool> {
+        let mut decoder = self.wake_grammar(
+            r#"["лекс", "[unk]", "алексей", "алекс", "лет", "лец", "лексика", "лекция", "лекции"]"#,
+        )?;
         decoder.accept(pcm)?;
         let result = decoder.read_json(decoder.api.final_result)?;
-        Ok(confusable_name(&result))
+        Ok(confusable_name(&result, after_ms))
     }
 
     pub(crate) fn align_words(
@@ -228,14 +229,22 @@ pub(crate) struct Recognition {
     pub wake_end_ms: Option<u64>,
 }
 
-fn confusable_name(result: &serde_json::Value) -> bool {
+fn confusable_name(result: &serde_json::Value, after_ms: u64) -> bool {
     let Some(words) = result["result"].as_array().filter(|words| words.len() == 1) else {
         return false;
     };
     let word = &words[0];
+    // A match on just the prefix must not veto a command that follows it.
+    if after_ms > 0
+        && word["end"]
+            .as_f64()
+            .is_none_or(|end| (end * 1000.).round() <= after_ms as f64)
+    {
+        return false;
+    }
     matches!(
         word["word"].as_str(),
-        Some("лет" | "лец" | "алекс" | "алексей")
+        Some("лет" | "лец" | "алекс" | "алексей" | "лексика" | "лекция" | "лекции")
     ) && word["conf"]
         .as_f64()
         .is_some_and(|confidence| confidence >= 0.90)
@@ -356,10 +365,22 @@ pub(crate) fn narrow_engine_path(path: &Path) -> io::Result<PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use super::{confusable_name, decode_result};
+    use super::decode_result;
+
+    #[test]
+    fn competing_word_must_cover_the_continuation() {
+        let prefix = json!({"result":[{"word":"лец","conf":1.,"end":0.54}]});
+        assert!(!super::confusable_name(&prefix, 540));
+        assert!(!super::confusable_name(&prefix, 760));
+        let whole = json!({"result":[{"word":"лексика","conf":1.,"end":0.96}]});
+        assert!(super::confusable_name(&whole, 760));
+        let missing = json!({"result":[{"word":"лец","conf":1.}]});
+        assert!(!super::confusable_name(&missing, 760));
+    }
 
     #[test]
     fn veto_requires_one_confident_competing_word() {
+        let confusable_name = |result: &serde_json::Value| super::confusable_name(result, 0);
         let heard = |word: &str, conf: f64| {
             serde_json::json!({
                 "result": [{"word":word,"conf":conf}]
@@ -367,6 +388,10 @@ mod tests {
         };
         assert!(confusable_name(&heard("лец", 1.)));
         assert!(confusable_name(&heard("лет", 0.91)));
+        for word in ["лексика", "лекция", "лекции"] {
+            assert!(confusable_name(&heard(word, 0.90)));
+            assert!(!confusable_name(&heard(word, 0.89)));
+        }
         assert!(!confusable_name(&heard("лец", 0.63)));
         assert!(!confusable_name(&heard("лекс", 1.)));
         assert!(!confusable_name(&heard("[unk]", 1.)));

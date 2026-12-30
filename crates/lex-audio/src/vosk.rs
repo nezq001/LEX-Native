@@ -44,14 +44,14 @@ impl Vosk {
         }
     }
     /// Reject an isolated candidate when the same acoustic model strongly
-    /// prefers a competing word in a grammar that includes it.
-    pub fn confusable_wake(&self, pcm: &[i16]) -> AudioResult<bool> {
+    /// prefers a competing word ending after `after_ms` relative to the PCM start.
+    pub fn confusable_wake(&self, pcm: &[i16], after_ms: u64) -> AudioResult<bool> {
         if pcm.is_empty() || pcm.len() > 2 * 16000 {
             return Ok(false);
         }
         match &self.backend {
-            Backend::Native(model) => model.confusable_wake(pcm),
-            Backend::Process(session) => session.confusable_wake(pcm),
+            Backend::Native(model) => model.confusable_wake(pcm, after_ms),
+            Backend::Process(session) => session.confusable_wake(pcm, after_ms),
         }
     }
     /// Derive conservative word intervals from 16 kHz mono audio and its known text.

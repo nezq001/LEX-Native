@@ -49,6 +49,7 @@ struct Utterance<P> {
     chunk_start: usize,
     visible: usize,
     playback: Option<P>,
+    prepared: Option<(String, Option<P>)>,
     playback_started: Option<Instant>,
     first_audio_us: Option<u64>,
     failure: Option<String>,
@@ -63,6 +64,7 @@ impl<P: Output> Utterance<P> {
             chunk_start: 0,
             visible: 0,
             playback: None,
+            prepared: None,
             playback_started: None,
             first_audio_us: None,
             failure: None,
@@ -78,6 +80,7 @@ impl<P: Output> Utterance<P> {
     }
 
     fn fail(&mut self, error: impl std::fmt::Display, echo_until: &mut Instant) {
+        self.prepared = None;
         if let Some(playback) = self.playback.take() {
             playback.mute();
             drop(playback);
@@ -93,7 +96,7 @@ impl<P: Output> Utterance<P> {
         finished: bool,
         echo_until: &mut Instant,
         first_audio: impl FnOnce(u64) -> AudioResult<()>,
-        speak: impl FnOnce(&str) -> AudioResult<P>,
+        speak: impl FnOnce(&str, Option<P>) -> AudioResult<P>,
     ) -> AudioResult<bool> {
         if let Some(playback) = &mut self.playback {
             if self.visible < self.offset && playback.audible_started() {
@@ -127,19 +130,27 @@ impl<P: Output> Utterance<P> {
         }
         if self.enabled && self.playback.is_none() {
             let pending = &text[self.offset..];
-            if let Some(count) = speech_chunk(pending, finished) {
+            // Finishing generation can move a comma break to the end of the sentence.
+            let (count, prepared) = match self.prepared.take() {
+                Some((prefix, Some(audio))) if pending.starts_with(&prefix) => {
+                    (Some(prefix.len()), Some(audio))
+                }
+                _ => (speech_chunk(pending, finished), None),
+            };
+            if let Some(count) = count {
                 self.chunk_start = self.offset;
                 self.offset += count;
-                let chunk = pending[..count].trim();
-                if !chunk.is_empty() {
+                if let Some(chunk) = speech_text(&pending[..count]) {
                     self.playback_started = Some(Instant::now());
-                    match speak(chunk) {
+                    match speak(chunk, prepared) {
                         Ok(playback) => self.playback = Some(playback),
                         Err(error) => {
                             self.fail(error, echo_until);
                             return Ok(finished);
                         }
                     }
+                } else {
+                    self.visible = self.offset;
                 }
             }
         }
@@ -154,7 +165,6 @@ pub(crate) struct Service<'a> {
     alignment: Option<read_along::Chunk>,
     enabled: bool,
     current: Option<Utterance<Playback>>,
-    prepared: Option<(String, Option<Playback>)>,
     echo_until: Instant,
     failed: bool,
     error: Option<String>,
@@ -169,7 +179,6 @@ impl<'a> Service<'a> {
             alignment: None,
             enabled: piper.is_some(),
             current: None,
-            prepared: None,
             echo_until: Instant::now(),
             failed: false,
             error: None,
@@ -210,14 +219,17 @@ impl<'a> Service<'a> {
         let aligner = &mut self.aligner;
         let plan = &mut self.alignment_plan;
         let alignment = &mut self.alignment;
-        let prepared = &mut self.prepared;
-        let complete =
-            current.poll(text, finished, &mut self.echo_until, first_audio, |chunk| {
+        let complete = current.poll(
+            text,
+            finished,
+            &mut self.echo_until,
+            first_audio,
+            |chunk, prepared| {
                 let piper = piper.ok_or_else(|| io::Error::other("speech backend unavailable"))?;
                 *alignment = None;
                 *plan = aligner.as_ref().and_then(|_| read_along::Plan::new(chunk));
-                if let Some((expected, Some(mut playback))) = prepared.take() {
-                    if expected == chunk && playback.release_prepared() {
+                if let Some(mut playback) = prepared {
+                    if playback.release_prepared() {
                         return Ok(playback);
                     }
                 }
@@ -226,16 +238,16 @@ impl<'a> Service<'a> {
                 } else {
                     piper.speak(chunk)
                 }
-            })?;
+            },
+        )?;
         if let Some(playback) = &mut current.playback {
-            if playback.audible_started() && prepared.is_none() {
+            if playback.audible_started() && current.prepared.is_none() {
                 let pending = &text[current.offset..];
                 if let (Some(piper), Some(count)) = (piper, speech_chunk(pending, finished)) {
-                    let chunk = pending[..count].trim();
-                    if !chunk.is_empty() {
+                    if let Some(chunk) = speech_text(&pending[..count]) {
                         // Speculation is optional. On failure, retry normally at the boundary.
-                        *prepared = Some((
-                            chunk.to_owned(),
+                        current.prepared = Some((
+                            pending[..count].to_owned(),
                             piper.prepare(chunk, aligner.is_some()).ok(),
                         ));
                     }
@@ -254,7 +266,6 @@ impl<'a> Service<'a> {
                 alignment.receive();
             }
         } else {
-            *prepared = None;
             *alignment = None;
             *plan = None;
         }
@@ -310,10 +321,42 @@ impl<'a> Service<'a> {
         playback.is_some_and(|playback| playback.first_output_us().is_some())
     }
     pub(crate) fn stop(&mut self) {
-        self.prepared = None;
         self.alignment_plan = None;
         self.alignment = None;
         self.current = None;
+    }
+}
+
+// Piper emits silence for a standalone punctuation tail, which playback treats as a failure.
+fn speech_text(text: &str) -> Option<&str> {
+    let text = text.trim();
+    text.chars()
+        .any(|c| !c.is_whitespace() && !".,;:!?…«»”’\"'()]}—-".contains(c))
+        .then_some(text)
+}
+
+fn continues_after_period(before: &str, after: &str, finished: bool) -> bool {
+    // A dot can arrive before a file extension or decimal digits. Keep ordinary
+    // Russian sentences ready on the final dot without waiting for another token.
+    if after.starts_with(|c: char| c.is_ascii_alphanumeric() || c.is_lowercase())
+        || (!finished && after.is_empty() && before.ends_with(|c: char| c.is_ascii_alphanumeric()))
+    {
+        return true;
+    }
+    let mut words = before.split_whitespace().rev();
+    let word = words.next().unwrap_or_default();
+    let previous = words.next().unwrap_or_default();
+    let next = after.trim_start_matches([' ', '\t']);
+    let pending = next.is_empty() && !finished;
+    match word {
+        "г" if previous.ends_with(|c: char| c.is_ascii_digit()) => false,
+        "г" | "ул" | "пр" | "пл" => pending || next.starts_with(char::is_alphabetic),
+        "т" => pending || next.starts_with(['е', 'д', 'п']),
+        "рис" => pending || next.starts_with(|c: char| c.is_ascii_digit()),
+        "е" | "д" | "п" | "т.е" | "т.д" | "т.п" | "см" | "напр" => {
+            pending || next.starts_with(|c: char| c.is_lowercase() || c.is_ascii_digit())
+        }
+        _ => false,
     }
 }
 
@@ -329,8 +372,15 @@ fn speech_chunk(text: &str, finished: bool) -> Option<usize> {
         if character.is_whitespace() {
             split = Some(index);
         }
-        if character == '.'
-            && text[..index].ends_with(|c: char| c.is_ascii_digit())
+        if character == '.' && continues_after_period(&text[..index], &text[index + 1..], finished)
+        {
+            continue;
+        }
+        if character == '?'
+            && text[..index]
+                .split_whitespace()
+                .next_back()
+                .is_some_and(|word| word.contains("://"))
             && !text[index + 1..].starts_with(char::is_whitespace)
             && (!finished || index + 1 < text.len())
         {
@@ -404,6 +454,37 @@ mod tests {
         );
     }
     #[test]
+    fn speech_keeps_file_names_urls_and_abbreviations_together() {
+        for sentence in [
+            "Файл называется Cargo.toml.",
+            "Читайте на https://example.org/find?q=lex.",
+            "Это пояснение, т. е. подсказка.",
+            "Подробности см. в тексте.",
+            "Откройте рис. 2 для примера.",
+            "Отправьте письмо в г. Омск.",
+            "Список дел и т. д.",
+            "Длина равна 20 см.",
+            "Это было в 2024 г.",
+        ] {
+            let text = format!("{sentence} Затем продолжим.");
+            for (end, _) in text.char_indices() {
+                if let Some(count) = speech_chunk(&text[..end], false) {
+                    assert_eq!(&text[..count], sentence);
+                }
+            }
+            assert_eq!(speech_chunk(&text, false), Some(sentence.len()));
+            assert_eq!(speech_chunk(&text, true), Some(sentence.len()));
+            assert_eq!(speech_chunk(sentence, true), Some(sentence.len()));
+        }
+        let ready = "Готов обычный ответ.";
+        assert_eq!(speech_chunk(ready, false), Some(ready.len()));
+        assert_eq!(
+            speech_chunk(&format!("{ready}Дальше."), true),
+            Some(ready.len())
+        );
+    }
+
+    #[test]
     fn waits_for_sentence_and_keeps_utf8_boundaries() {
         assert!(speech_chunk("Это первый фрагмент", false).is_none());
         assert_eq!(
@@ -417,6 +498,143 @@ mod tests {
         let long = "слово ".repeat(80);
         assert!(long.is_char_boundary(speech_chunk(&long, false).unwrap()));
     }
+    #[test]
+    fn streamed_punctuation_finishes_without_an_extra_voice_request() {
+        let now = Instant::now();
+        assert_eq!(speech_text(" 3 "), Some("3"));
+        assert_eq!(speech_text(" + "), Some("+"));
+        assert_eq!(speech_text("!» Дальше."), Some("!» Дальше."));
+        for tail in ["..", "»", "?!", "!»", "…", "  "] {
+            let mut speech = Utterance::<Fake>::new(true, now);
+            let mut echo = now;
+            let first = "Ответ готов.";
+            let text = format!("{first}{tail}");
+            assert!(!speech
+                .poll(
+                    first,
+                    false,
+                    &mut echo,
+                    |_| panic!(),
+                    |chunk, _| {
+                        assert_eq!(chunk, first);
+                        Ok(fake(Rc::new(Cell::new(true))))
+                    },
+                )
+                .unwrap());
+            assert!(speech
+                .poll(
+                    &text,
+                    true,
+                    &mut echo,
+                    |_| Ok(()),
+                    |chunk, _| panic!("unexpected voice request for {chunk:?}"),
+                )
+                .unwrap());
+            assert_eq!(speech.visible_len(&text), text.len());
+        }
+    }
+
+    #[test]
+    fn prepared_clause_survives_generation_finishing_during_playback() {
+        let now = Instant::now();
+        let mut echo = now;
+        let mut speech = Utterance::<Fake>::new(true, now);
+        let first = "Это первый фрагмент.";
+        let clause = " Когда процессор получает запрос,";
+        let tail = " он проверяет кэш.";
+        let partial = format!("{first}{clause} он");
+        let text = format!("{first}{clause}{tail}");
+        let done = Rc::new(Cell::new(false));
+        speech
+            .poll(
+                &partial,
+                false,
+                &mut echo,
+                |_| Ok(()),
+                |chunk, prepared| {
+                    assert!(prepared.is_none());
+                    assert_eq!(chunk, first);
+                    Ok(fake(done.clone()))
+                },
+            )
+            .unwrap();
+        let pending = &partial[speech.offset..];
+        let count = speech_chunk(pending, false).unwrap();
+        assert_eq!(&pending[..count], clause);
+        let clause_done = Rc::new(Cell::new(false));
+        speech.prepared = Some((pending[..count].to_owned(), Some(fake(clause_done.clone()))));
+        done.set(true);
+        speech
+            .poll(
+                &text,
+                true,
+                &mut echo,
+                |_| Ok(()),
+                |chunk, prepared| {
+                    assert_eq!(chunk, clause.trim());
+                    Ok(prepared.expect("prepared audio must be reused"))
+                },
+            )
+            .unwrap();
+        assert_eq!(speech.visible_len(&text), first.len());
+        assert_eq!(&text[speech.offset..], tail);
+        assert!(!speech
+            .poll(&text, true, &mut echo, |_| panic!(), |_, _| panic!())
+            .unwrap());
+        assert_eq!(speech.visible_len(&text), first.len() + clause.len());
+        assert_eq!(&text[speech.offset..], tail);
+        clause_done.set(true);
+        speech
+            .poll(
+                &text,
+                true,
+                &mut echo,
+                |_| panic!(),
+                |chunk, prepared| {
+                    assert!(prepared.is_none());
+                    assert_eq!(chunk, tail.trim());
+                    Ok(fake(done.clone()))
+                },
+            )
+            .unwrap();
+        assert_eq!(speech.visible_len(&text), first.len() + clause.len());
+        assert!(speech
+            .poll(&text, true, &mut echo, |_| panic!(), |_, _| panic!())
+            .unwrap());
+        assert_eq!(speech.visible_len(&text), text.len());
+    }
+
+    #[test]
+    fn failed_or_stale_preparation_keeps_normal_sentence_boundaries() {
+        let now = Instant::now();
+        let mut echo = now;
+        let text = "Когда процессор получает запрос, он проверяет кэш.";
+        for previous in [
+            ("Когда процессор получает запрос,", None),
+            (
+                "Если процессор получает запрос,",
+                Some(fake(Rc::new(Cell::new(false)))),
+            ),
+        ] {
+            let mut speech = Utterance::<Fake>::new(true, now);
+            speech.prepared = Some((previous.0.into(), previous.1));
+            speech
+                .poll(
+                    text,
+                    true,
+                    &mut echo,
+                    |_| panic!(),
+                    |chunk, prepared| {
+                        assert_eq!(chunk, text);
+                        assert!(prepared.is_none());
+                        Ok(fake(Rc::new(Cell::new(false))))
+                    },
+                )
+                .unwrap();
+            assert!(speech.prepared.is_none());
+        }
+    }
+
     #[test]
     fn streaming_is_serial_reports_first_audio_once_and_gates_echo() {
         let now = Instant::now();
@@ -437,7 +655,7 @@ mod tests {
                         events += 1;
                         Ok(())
                     },
-                    |chunk| {
+                    |chunk, _| {
                         chunks.push(chunk.to_owned());
                         Ok(fake(done.clone()))
                     },
@@ -460,10 +678,10 @@ mod tests {
         let mut echo = now;
         let mut speech = Utterance::<Fake>::new(false, now);
         assert!(!speech
-            .poll("текст", false, &mut echo, |_| panic!(), |_| panic!())
+            .poll("текст", false, &mut echo, |_| panic!(), |_, _| panic!())
             .unwrap());
         assert!(speech
-            .poll("текст", true, &mut echo, |_| panic!(), |_| panic!())
+            .poll("текст", true, &mut echo, |_| panic!(), |_, _| panic!())
             .unwrap());
         assert_eq!(echo, now);
     }
@@ -478,7 +696,7 @@ mod tests {
                 true,
                 &mut echo,
                 |_| Ok(()),
-                |_| {
+                |_, _| {
                     let mut output = fake(Rc::new(Cell::new(false)));
                     output.fail = true;
                     Ok(output)
@@ -492,7 +710,7 @@ mod tests {
                 false,
                 &mut echo,
                 |_| Ok(()),
-                |_| panic!()
+                |_, _| panic!()
             )
             .unwrap());
         assert!(speech.failure.is_some());
@@ -505,7 +723,7 @@ mod tests {
                 true,
                 &mut echo,
                 |_| panic!(),
-                |_| panic!()
+                |_, _| panic!()
             )
             .unwrap());
     }
@@ -521,7 +739,7 @@ mod tests {
                 false,
                 &mut echo,
                 |_| panic!(),
-                |_| Err(io::Error::other("device missing").into())
+                |_, _| Err(io::Error::other("device missing").into())
             )
             .unwrap());
         assert_eq!(speech.failure.as_deref(), Some("device missing"));
@@ -531,7 +749,7 @@ mod tests {
                 true,
                 &mut echo,
                 |_| panic!(),
-                |_| panic!()
+                |_, _| panic!()
             )
             .unwrap());
     }
@@ -547,7 +765,7 @@ mod tests {
                 true,
                 &mut echo,
                 |_| Ok(()),
-                |_| Ok(fake(Rc::new(Cell::new(false)))),
+                |_, _| Ok(fake(Rc::new(Cell::new(false)))),
             )
             .unwrap();
         assert!(speech
@@ -556,7 +774,7 @@ mod tests {
                 true,
                 &mut echo,
                 |_| Err(io::Error::other("UI event failed").into()),
-                |_| panic!()
+                |_, _| panic!()
             )
             .is_err());
         assert!(speech.failure.is_none());
