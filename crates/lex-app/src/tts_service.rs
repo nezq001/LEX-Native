@@ -2,7 +2,7 @@
 mod read_along;
 
 use lex_audio::{
-    tts::{Piper, Playback},
+    tts::{Piper, Playback, Preloaded},
     AudioResult,
 };
 use std::{
@@ -168,6 +168,7 @@ pub(crate) struct Service<'a> {
     duration_ms: Option<u32>,
     enabled: bool,
     current: Option<Utterance<Playback>>,
+    preload: Option<AudioResult<Preloaded<'a>>>,
     echo_until: Instant,
     failed: bool,
     error: Option<String>,
@@ -184,6 +185,7 @@ impl<'a> Service<'a> {
             duration_ms: None,
             enabled: piper.is_some(),
             current: None,
+            preload: None,
             echo_until: Instant::now(),
             failed: false,
             error: None,
@@ -221,6 +223,7 @@ impl<'a> Service<'a> {
             .as_mut()
             .ok_or_else(|| io::Error::other("no active speech"))?;
         let piper = self.piper;
+        let preload = &mut self.preload;
         let aligner = &mut self.aligner;
         let plan = &mut self.alignment_plan;
         let alignment = &mut self.alignment;
@@ -240,9 +243,25 @@ impl<'a> Service<'a> {
                     }
                 }
                 // The sample clock also drives captions for numbers and mixed scripts.
-                piper.speak_for_alignment(chunk)
+                match preload.take().and_then(Result::ok) {
+                    Some(ready) => ready.speak_for_alignment(chunk),
+                    None => piper.speak_for_alignment(chunk),
+                }
             },
         )?;
+        // Only speculative while the first phrase is still arriving. Retain an
+        // error until the real attempt so a failed launch cannot repeat per token.
+        if current.enabled
+            && !finished
+            && current.offset == 0
+            && preload.is_none()
+            && !text.trim().is_empty()
+        {
+            *preload = piper.map(Piper::preload);
+        }
+        if complete {
+            *preload = None;
+        }
         if let Some(playback) = &mut current.playback {
             if playback.audible_started() && current.prepared.is_none() {
                 let pending = &text[current.offset..];
@@ -349,6 +368,7 @@ impl<'a> Service<'a> {
         self.alignment = None;
         self.caption = 0..0;
         self.duration_ms = None;
+        self.preload = None;
         self.current = None;
     }
 }
@@ -404,6 +424,12 @@ fn speech_text(text: &str) -> Option<Cow<'_, str>> {
             spoken.to_mut().replace_range(at..at + 2, "  ");
         }
     }
+    // Keep punctuation in the UI and byte positions in the alignment copy.
+    for (at, _) in text.match_indices('.') {
+        if internal_period(&text[..at], &text[at + 1..], true, true) {
+            spoken.to_mut().replace_range(at..at + 1, " ");
+        }
+    }
     Some(spoken)
 }
 
@@ -415,19 +441,53 @@ fn continues_after_period(before: &str, after: &str, finished: bool) -> bool {
     {
         return true;
     }
+    internal_period(before, after, finished, false)
+}
+
+fn internal_period(before: &str, after: &str, finished: bool, spoken: bool) -> bool {
     let mut words = before.split_whitespace().rev();
     let word = words.next().unwrap_or_default().trim_start_matches('*');
     let previous = words.next().unwrap_or_default();
     let next = after.trim_start_matches([' ', '\t', '\u{a0}', '\u{202f}', '*']);
     let pending = next.is_empty() && !finished;
+    // A single capital can be a label. Only join initials in pairs.
+    let initial =
+        |s: &str| s.chars().count() == 1 && s.starts_with(|c: char| matches!(c, 'А'..='Я' | 'Ё'));
+    if word.split('.').all(initial) {
+        if pending {
+            return true;
+        }
+        if word.contains('.') || previous.strip_suffix('.').is_some_and(initial) {
+            // shortcut: assume a preceding capitalized word is a surname until name parsing is available.
+            let prior = if word.contains('.') {
+                previous
+            } else {
+                words.next().unwrap_or_default()
+            };
+            return !prior.starts_with(char::is_uppercase) && next.starts_with(char::is_uppercase);
+        }
+        return next.split_once('.').is_some_and(|(head, _)| initial(head))
+            || (!finished && initial(next));
+    }
+    if spoken {
+        let soften = match word {
+            "ул" | "кв" | "корп" | "ч" | "мин" | "сек" | "руб" | "коп" => true,
+            "д" => next.starts_with(|c: char| c.is_ascii_digit()),
+            _ => false,
+        };
+        if !soften || next.len() == after.len() {
+            return false;
+        }
+    }
     match word {
-        "г" if previous.ends_with(|c: char| c.is_ascii_digit()) => false,
+        "г" if previous.ends_with(|c: char| c.is_ascii_digit()) => {
+            pending || next.starts_with(char::is_lowercase)
+        }
         "г" | "ул" | "пр" | "пл" => pending || next.starts_with(char::is_alphabetic),
         "т" => pending || next.starts_with(['е', 'д', 'п']),
-        "рис" => pending || next.starts_with(|c: char| c.is_ascii_digit()),
-        "е" | "д" | "п" | "т.е" | "т.д" | "т.п" | "см" | "напр" | "руб" | "коп" | "мин" | "сек" => {
-            pending || next.starts_with(|c: char| c.is_lowercase() || c.is_ascii_digit())
-        }
+        "рис" | "кв" | "корп" => pending || next.starts_with(|c: char| c.is_ascii_digit()),
+        "е" | "д" | "п" | "т.е" | "т.д" | "т.п" | "см" | "напр" | "руб" | "коп" | "мин" | "сек"
+        | "ч" => pending || next.starts_with(|c: char| c.is_lowercase() || c.is_ascii_digit()),
         _ => false,
     }
 }
@@ -581,6 +641,54 @@ mod tests {
             speech_chunk(&format!("{ready}Дальше."), true),
             Some(ready.len())
         );
+    }
+
+    #[test]
+    fn streamed_initials_and_measurements_keep_caption_positions() {
+        for sentence in [
+            "Эту книгу написал А. С. Пушкин.",
+            "Автор текста А.С. Пушкин.",
+            "Автор текста А.\u{a0}С.\u{202f}Пушкин.",
+            "Работы начались в 2024 г. после проверки.",
+            "Перерыв продлится 2 ч. 15 мин. до старта.",
+            "Мы живём на ул. Лесной в д. 8 кв. 12.",
+            "Цена составила 20 руб. 30 коп.",
+            "Живу в г.Москве на ул.Лесной.",
+            "Я помог им.",
+            "Автор — Пушкин А. С.",
+            "Автор — Пушкин А.С.",
+        ] {
+            let reply = format!("{sentence} Далее ещё фраза.");
+            for (end, _) in reply.char_indices() {
+                if let Some(n) = speech_chunk(&reply[..end], false) {
+                    assert_eq!(&reply[..n], sentence);
+                }
+            }
+            assert_eq!(speech_chunk(&reply, true), Some(sentence.len()));
+            let spoken = speech_text(sentence).unwrap();
+            assert_eq!(spoken.len(), sentence.len());
+            assert!(spoken.ends_with('.'));
+        }
+        assert_eq!(
+            speech_text("Это текст А. С. Пушкина.").unwrap(),
+            "Это текст А  С  Пушкина."
+        );
+        assert_eq!(
+            speech_text("Ещё 2 ч. 15 мин. до старта.").unwrap(),
+            "Ещё 2 ч  15 мин  до старта."
+        );
+        for text in [
+            "Пример 12.34 и 1.5.",
+            "В 2024 г. прошёл год.",
+            "Это т. е. пример.",
+            "Файл ул.txt.",
+            "Адрес https://example.org.",
+            "Файл Cargo.toml.",
+            "Это 2024 г.",
+            "Ответ А. Затем Б.",
+        ] {
+            assert_eq!(speech_text(text).as_deref(), Some(text));
+        }
     }
 
     #[test]
@@ -896,6 +1004,31 @@ mod tests {
             .is_err());
         assert!(speech.failure.is_none());
     }
+    #[test]
+    #[ignore = "requires isolated Piper assets, no output device"]
+    fn windows_preload_streaming_voice_cancels_without_playback() -> AudioResult<()> {
+        let assets = std::path::PathBuf::from(std::env::var("LEX_MODEL_TEST_ASSETS")?);
+        let piper = Piper::open(
+            &assets.join("runtime/piper/piper.exe"),
+            &assets.join("models/piper/ru_RU-denis-medium.onnx"),
+        )?;
+        let mut service = Service::new(Some(&piper));
+        for enabled in [false, true, true] {
+            service.set_enabled(enabled);
+            service.begin(Instant::now())?;
+            service.poll(" ", false, |_| panic!())?;
+            assert!(service.preload.is_none());
+            for text in ["Лёд", "Лёд плавает"] {
+                assert_eq!(speech_chunk(text, false), None);
+                service.poll(text, false, |_| panic!())?;
+                assert_eq!(matches!(service.preload, Some(Ok(_))), enabled);
+            }
+            service.stop();
+            assert!(service.preload.is_none());
+        }
+        Ok(())
+    }
+
     #[test]
     fn unavailable_voice_and_concurrent_turns_are_handled() {
         let mut service = Service::new(None);

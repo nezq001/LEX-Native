@@ -21,6 +21,19 @@ fn reply_budget(text: &str, compact: u32) -> u32 {
         {
             return lex_llm::MAX_REPLY_TOKENS;
         }
+        // Require output units after ambiguous cues like "в" and "хочу".
+        if matches!(word, "в" | "хочу") {
+            let mut tail = words.clone();
+            let count = tail.next();
+            let unit = tail.find(|w| !matches!(*w, "коротких" | "простых" | "кратких"));
+            if matches!(
+                unit,
+                Some("предложениях" | "предложений" | "пунктах" | "пунктов" | "примеров")
+            ) && needs_long_reply(count, false)
+            {
+                return lex_llm::MAX_REPLY_TOKENS;
+            }
+        }
         let list = matches!(word, "перечисли" | "списком");
         if !list
             && !matches!(
@@ -42,13 +55,21 @@ fn reply_budget(text: &str, compact: u32) -> u32 {
         }
         let count = words
             .clone()
-            .find(|w| !matches!(*w, "мне" | "из" | "пожалуйста"))
-            .and_then(crate::system_intents::number);
-        if count.map_or(list, |n| (4..=100).contains(&n)) {
+            .find(|w| !matches!(*w, "мне" | "из" | "пожалуйста"));
+        if needs_long_reply(count, list) {
             return lex_llm::MAX_REPLY_TOKENS;
         }
     }
     compact
+}
+
+fn needs_long_reply(count: Option<&str>, default: bool) -> bool {
+    matches!(
+        count,
+        Some("четырех" | "пяти" | "шести" | "семи" | "восьми" | "девяти" | "десяти")
+    ) || count
+        .and_then(crate::system_intents::number)
+        .map_or(default, |n| (4..=100).contains(&n))
 }
 
 pub(crate) enum Start {
@@ -203,6 +224,11 @@ mod tests {
                 "Назови, пожалуйста, 7 идей",
                 "Топ-10 книг",
                 "А теперь развёрнуто.",
+                "А теперь в семи предложениях.",
+                "Объясни в четырёх коротких предложениях, что такое кэш.",
+                "Как возникает эхо? Ответь в 6 коротких предложениях.",
+                "А теперь дай список из восьми пунктов.",
+                "Хочу 8 примеров использования кэша, пронумеруй их.",
             ] {
                 assert_eq!(reply_budget(text, compact), 384, "{text}");
             }
@@ -214,6 +240,13 @@ mod tests {
                 "Что такое список?",
                 "Назови 2026 год по восточному календарю",
                 "Что такое Windows 10?",
+                "Что случилось в 2024 году?",
+                "В семи часах сколько минут?",
+                "Хочу 8 ГБ памяти, хватит?",
+                "Выбери один из восьми вариантов",
+                "Выбери один из восьми примеров",
+                "Что значит пять предложений?",
+                "Ответь в трёх коротких предложениях.",
                 "Сколько будет пять плюс десять?",
                 "Без подробностей. Только название.",
             ] {

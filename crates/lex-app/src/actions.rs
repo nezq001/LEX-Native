@@ -693,9 +693,21 @@ impl Actions {
 
     pub(crate) fn app_explanation(&self, text: &str, in_dialogue: bool) -> Option<String> {
         let question = text.trim().trim_end_matches(['.', '?', '!']).to_lowercase();
-        let command = question
+        let brief = [
+            " объясни в одном предложении",
+            " объясни одним предложением",
+            " ответь в одном предложении",
+            " ответь одним предложением",
+            " ничего не запускай",
+            " ничего не выполняй",
+        ]
+        .iter()
+        .find_map(|suffix| question.strip_suffix(suffix))
+        .map(|base| base.trim_end_matches(['.', '?', '!', ',']));
+        let base = brief.unwrap_or(&question);
+        let command = base
             .strip_prefix("что значит ")
-            .or_else(|| question.strip_prefix("что означает "))?;
+            .or_else(|| base.strip_prefix("что означает "))?;
         let explicit = command.starts_with("команда ");
         let command = command.strip_prefix("команда ").unwrap_or(command);
         let command = command.trim_matches(['«', '»', '"', '„', '“', '”']);
@@ -711,6 +723,7 @@ impl Actions {
             return None;
         }
         if self.custom.command(text).is_some()
+            || brief.is_some_and(|q| self.custom.command(q).is_some())
             || self.custom.command(command).is_some()
             || self.custom.alias(target).is_some()
             || self.app_id(name) != id
@@ -728,6 +741,9 @@ impl Actions {
             "открыть" | "запустить" => {
                 Some(format!("В LEX это просьба запустить приложение {app}."))
             }
+            "закрыть" if brief.is_some() => Some(format!(
+                "В LEX это просьба закрыть окна {app}, при этом приложение может остаться в фоне."
+            )),
             "закрыть" => Some(format!(
                 "В LEX это просьба закрыть окна {app}. Приложение может продолжить работу в фоне."
             )),
@@ -1444,6 +1460,65 @@ mod local_outcome_tests {
         assert!(!actions.can_answer_spoken_time("Покажи время!"));
         assert!(!actions.can_answer_spoken_time("Скажи мне время."));
         assert!(actions.can_answer_time("Скажи мне время."));
+    }
+
+    #[test]
+    fn app_explanations_respect_a_single_sentence_request() {
+        let profile = TestProfile::new();
+        let mut actions = Actions::open(profile.path()).unwrap();
+        let question = "Что означает команда «закрыть Стим»? Объясни в одном предложении.";
+        let answer = actions.app_explanation(question, true).unwrap();
+        assert_eq!(
+            actions
+                .app_explanation(
+                    "Что означает команда „закрыть Стим“? Объясни в одном предложении.",
+                    true
+                )
+                .as_ref(),
+            Some(&answer)
+        );
+        for question in [
+            "Что значит «закрыть Стим»? Ничего не запускай.",
+            "Что означает команда закрыть Стим, ничего не выполняй!",
+        ] {
+            assert_eq!(
+                actions.app_explanation(question, true).as_ref(),
+                Some(&answer)
+            );
+        }
+        assert_eq!(answer.matches('.').count(), 1);
+        assert!(answer.contains("закрыть окна Steam") && answer.contains("в фоне"));
+        assert!(actions
+            .app_explanation("Что значит открыть ДС, ответь одним предложением", false)
+            .unwrap()
+            .contains("Discord"));
+        for text in [
+            "Закрой Стим. Объясни в одном предложении.",
+            "Закрой Стим. Ничего не запускай.",
+            "Что значит закрыть Стим? Ничего не запускай и закрой его.",
+            "Что значит закрыть Стим? Объясни в одном предложении и запусти его.",
+            "Что означает команда не закрывать Стим? Ответь одним предложением.",
+            "Что значит открыть ТГ и ДС? Объясни одним предложением.",
+            "Что значит открыть Хром? Ответь одним предложением.",
+        ] {
+            assert!(actions.app_explanation(text, true).is_none(), "{text}");
+        }
+        for trigger in [
+            question,
+            "Что означает команда закрыть Стим",
+            "закрыть Стим",
+        ] {
+            actions.custom.entries = vec![crate::custom_commands::Entry {
+                title: "Свой ответ".into(),
+                phrases: trigger.into(),
+                kind: crate::custom_commands::Kind::Command,
+                content: "скажи Привет".into(),
+            }];
+            assert!(
+                actions.app_explanation(question, false).is_none(),
+                "{trigger}"
+            );
+        }
     }
 
     #[test]

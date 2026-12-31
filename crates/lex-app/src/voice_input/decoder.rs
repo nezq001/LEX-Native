@@ -430,6 +430,9 @@ impl Recognizer {
                             && allow_local_recovery
                             && (agreed_local_followup(&text, &expected)
                                 || agreed_question(&text, &expected)
+                                || (russian_candidate
+                                    && mode == VoiceMode::Command
+                                    && same_structure_topic(&text, &expected, &is_custom))
                                 || variant.as_deref().is_some_and(|query| {
                                     probe_russian
                                         && query.starts_with("объясни ")
@@ -663,6 +666,30 @@ impl Recognizer {
                 confirmed_clock(variant.as_deref()?, parakeet_followup.as_deref()?, russian)
             };
             let mut russian_wake = None;
+            // Verify one disputed word at a different tempo. Count the trimmed
+            // audio against the four-second limit and keep normal checks on a miss.
+            let retry = parakeet_followup.as_deref().filter(|candidate| {
+                followup_only
+                    && probe_russian
+                    && mode == VoiceMode::Command
+                    && allow_local_recovery
+                    && app_prompt.is_some()
+                    && question_retry(candidate, &expected, &is_custom)
+            });
+            if let Some(candidate) = retry {
+                let speech = trim_silence(&pcm, 10);
+                if speech.len() <= 4 * 16000 * 5 / 6
+                    && recognition
+                        .recognize_russian_whisper(&slower_question(speech))
+                        .is_ok_and(|text| {
+                            agrees_with_preview(&text, &crate::custom_commands::key(candidate))
+                                && crate::perception::Request::parse(&text).is_none()
+                        })
+                {
+                    return Ok((candidate.to_owned(), false));
+                }
+                check_cancelled(&cancel)?;
+            }
             if probe_short || wake_only || (probe_russian && !verify_medium) {
                 if let Ok(text) = recognition.recognize_short_whisper(&pcm) {
                     let command = if wake_check {
@@ -826,6 +853,16 @@ impl Recognizer {
                         return Ok((clock.to_owned(), false));
                     }
                     let key = crate::custom_commands::key(&text);
+                    if mode == VoiceMode::Command
+                        && allow_local_recovery
+                        && expected.contains(" не ")
+                    {
+                        if let Some(candidate) = parakeet_followup.as_deref().filter(|candidate| {
+                            confirmed_contrast(candidate, &expected, &key, &is_custom)
+                        }) {
+                            return Ok((candidate.to_owned(), false));
+                        }
+                    }
                     if russian_preview(&key)
                         && (key == expected
                             || agrees_cursor(&text)
@@ -1140,9 +1177,201 @@ fn explanation_prefix(text: &str) -> bool {
     .any(|prefix| text.starts_with(prefix))
 }
 
+fn question_retry(candidate: &str, preview: &str, is_custom: impl Fn(&str) -> bool) -> bool {
+    let key = crate::custom_commands::key(candidate);
+    let Some((prefix, last)) = key.rsplit_once(' ') else {
+        return false;
+    };
+    let disputed = preview
+        .strip_prefix(prefix)
+        .and_then(|tail| tail.strip_prefix(' '));
+    fn word(s: &str) -> bool {
+        s.chars().count() >= 3
+            && s.chars().all(|c| matches!(c, 'а'..='я'))
+            && s != "без"
+            && !s.starts_with("не")
+            && !s.starts_with("ни")
+    }
+    // A disputed final vowel still requires Whisper to confirm the entire comparison.
+    fn comparison(text: &str) -> Option<(&str, &str)> {
+        let (left, right) = text.strip_prefix("чем отличается ")?.split_once(" от ")?;
+        let stem = left.strip_suffix(['а', 'я', 'о', 'е', 'ы', 'и', 'у', 'ю'])?;
+        let clipped = ["ого", "его", "ой", "ей", "ых", "их"]
+            .iter()
+            .any(|suffix| right.ends_with(suffix));
+        (word(left) && word(right) && !clipped).then_some((stem, right))
+    }
+    if let Some(pair) = comparison(&key) {
+        return preview != key
+            && comparison(preview) == Some(pair)
+            && !is_custom(&key)
+            && crate::perception::Request::parse(preview).is_none()
+            && crate::perception::Request::parse(candidate).is_none();
+    }
+    explanation_prefix(&key)
+        && word(last)
+        && (disputed.is_some_and(|other| other != last && word(other))
+            || (preview == "объясни простыми словами" && prefix == preview))
+        && !is_custom(&key)
+        && crate::perception::Request::parse(preview).is_none()
+        && agreed_question(candidate, &key)
+}
+
+// Stretch the verification copy by 6/5, interpolating between adjacent PCM16 samples.
+fn slower_question(audio: &[i16]) -> Vec<i16> {
+    (0..audio.len().saturating_sub(1) * 6)
+        .step_by(5)
+        .map(|i| {
+            let left = i32::from(audio[i / 6]);
+            let right = i32::from(audio[i / 6 + 1]);
+            (left + ((right - left) * (i % 6) as i32).div_euclid(6)) as i16
+        })
+        .collect()
+}
+
+fn adjective_ending(word: &str) -> bool {
+    ["ая", "яя", "ое", "ее", "ые", "ие", "ый", "ий", "ой"]
+        .iter()
+        .any(|ending| word.ends_with(ending))
+}
+
+fn compact_topic(topic: &str) -> bool {
+    let word = |s: &str| s.chars().count() >= 3 && s.chars().all(|c| matches!(c, 'а'..='я'));
+    match topic.split_once(' ') {
+        Some((first, second)) => word(first) && adjective_ending(first) && word(second),
+        None => word(topic),
+    }
+}
+
+fn contrast_topic(topic: &str) -> bool {
+    let Some((left, right)) = topic.strip_prefix("не ").and_then(|s| s.split_once(" а ")) else {
+        return false;
+    };
+    [left, right].iter().all(|word| {
+        !word.contains(' ')
+            && compact_topic(word)
+            && !adjective_ending(word)
+            && !matches!(
+                *word,
+                "этот"
+                    | "эта"
+                    | "это"
+                    | "эти"
+                    | "без"
+                    | "нет"
+                    | "или"
+                    | "для"
+                    | "как"
+                    | "что"
+                    | "когда"
+                    | "мои"
+                    | "мой"
+                    | "моя"
+                    | "мое"
+                    | "твои"
+                    | "твой"
+                    | "твоя"
+                    | "твое"
+            )
+            && !matches!(
+                *word,
+                "включи"
+                    | "выключи"
+                    | "открой"
+                    | "закрой"
+                    | "запусти"
+                    | "удали"
+                    | "останови"
+            )
+    })
+}
+
+// Vosk and Parakeet must both hear "не". Whisper must confirm both nouns in order.
+fn confirmed_contrast(
+    candidate: &str,
+    preview: &str,
+    russian: &str,
+    is_custom: impl Fn(&str) -> bool,
+) -> bool {
+    let key = crate::custom_commands::key(candidate);
+    let Some((prefix, topic)) = key.split_once(" не ") else {
+        return false;
+    };
+    let Some((head, rest)) = russian.split_once(" и ") else {
+        return false;
+    };
+    (prefix.starts_with("зачем нуж") || prefix.starts_with("для чего нуж"))
+        && prefix == head
+        && topic == rest
+        && preview.strip_suffix(['а', 'я']) == Some(key.as_str())
+        && !is_custom(russian)
+        && crate::perception::Request::parse(preview).is_none()
+        && crate::perception::Request::parse(russian).is_none()
+        && same_structure_topic(candidate, &key, is_custom)
+}
+
+// Permit inflection differences only within the same question and identical subject.
+fn same_structure_topic(text: &str, expected: &str, is_custom: impl Fn(&str) -> bool) -> bool {
+    fn subject(question: &str) -> Option<(&str, &str)> {
+        let (stem, rest) = ["как устроен", "зачем нуж", "для чего нуж"]
+            .iter()
+            .find_map(|stem| question.strip_prefix(stem).map(|rest| (*stem, rest)))?;
+        let (ending, topic) = rest.split_once(' ')?;
+        let valid = match stem {
+            "как устроен" => matches!(ending, "" | "а" | "о" | "ы"),
+            _ => matches!(ending, "ен" | "на" | "но" | "ны"),
+        };
+        (valid && (compact_topic(topic) || (stem != "как устроен" && contrast_topic(topic))))
+            .then_some((stem, topic))
+    }
+    let Some(topic) = subject(expected) else {
+        return false;
+    };
+    let key = crate::custom_commands::key(text);
+    subject(&key) == Some(topic)
+        && !is_custom(&key)
+        && crate::perception::Request::parse(expected).is_none()
+        && if topic.1.starts_with("не ") {
+            crate::perception::Request::parse(text).is_none()
+        } else {
+            agreed_question(text, &key)
+        }
+}
+
 fn agreed_question(text: &str, expected: &str) -> bool {
     if crate::actions::asks_local_time(expected) {
         return crate::actions::asks_local_time(text) && agrees_with_preview(text, expected);
+    }
+    let purpose = [
+        "зачем нужен ",
+        "зачем нужна ",
+        "зачем нужны ",
+        "зачем нужно ",
+        "для чего нужен ",
+        "для чего нужна ",
+        "для чего нужны ",
+        "для чего нужно ",
+        "откуда берется ",
+        "откуда берутся ",
+    ]
+    .iter()
+    .find_map(|prefix| expected.strip_prefix(prefix))
+    .is_some_and(|topic| {
+        // A clipped adjective or demonstrative still needs full verification.
+        let last = topic.rsplit(' ').next().unwrap_or_default();
+        compact_topic(topic)
+            && !adjective_ending(last)
+            && !matches!(
+                last,
+                "этот" | "эта" | "это" | "эти" | "когда" | "что" | "как"
+            )
+    });
+    if purpose || expected.starts_with("как устроен") || expected.starts_with("как работают ")
+    {
+        let last = expected.rsplit(' ').next().unwrap_or_default();
+        if last.chars().count() < 3 || matches!(last, "без" | "нет" | "для" | "или") {
+            return false;
+        }
     }
     // "Опиши экран …" and other action prefixes must keep the normal verification path.
     let question = [
@@ -1152,13 +1381,17 @@ fn agreed_question(text: &str, expected: &str) -> bool {
         "что такое ",
         "что означает ",
         "сколько времени ",
+        "как работают ",
+        "как устроена ",
+        "как устроено ",
+        "как устроены ",
         "объясни что такое ",
         "объясни как ",
         "объясни почему ",
     ]
     .iter()
     .any(|prefix| expected.starts_with(prefix));
-    (question || explanation_prefix(expected))
+    (purpose || question || explanation_prefix(expected))
         && expected.chars().all(|c| matches!(c, 'а'..='я' | ' '))
         && crate::perception::Request::parse(text).is_none()
         && agrees_with_preview(text, expected)
@@ -1867,6 +2100,238 @@ mod short_wake_tests {
     }
 
     #[test]
+    fn question_retry_only_verifies_one_disputed_word() {
+        use super::{question_retry, slower_question};
+        let retry = |candidate, preview| question_retry(candidate, preview, |_| false);
+        assert!(retry("Как устроен поезд?", "как устроен повесть"));
+        let sea = "Чем отличается море от океана?";
+        let preview = "чем отличается моря от океана";
+        assert!(retry(sea, preview));
+        assert!(!question_retry(sea, preview, |_| true));
+        assert!(!retry(sea, "чем отличается озеро от океана"));
+        assert!(!retry(
+            "Чем отличается море от черного?",
+            "чем отличается моря от черного"
+        ));
+        assert!(!super::agreed_question(
+            sea,
+            "чем отличается море от океана"
+        ));
+        for other in [
+            "чем отличается море от океана",
+            "чем отличается моря от реки",
+            "чем отличается не море от океана",
+            "чем отличается моря от океана и озера",
+            "чем отличается моря от",
+        ] {
+            assert!(!retry(sea, other), "{other}");
+        }
+        assert!(retry(
+            "Объясни простыми словами эхо.",
+            "объясни простыми словами"
+        ));
+        for (candidate, preview) in [
+            ("Как устроен поезд?", "как устроен поезд"),
+            ("Как устроен поезд?", "как устроен ночной поезд"),
+            ("Как устроен поезд?", "как работает поезд"),
+            ("Как работает интернет?", "почему не работает интернет"),
+            ("Почему снег белый?", "почему снег не белый"),
+            ("Почему снег белый?", "почему снег нет"),
+            ("Почему это нельзя?", "почему это можно"),
+            ("Почему это можно?", "почему это нельзя"),
+            ("Почему ответ верный?", "почему ответ неверный"),
+            ("Почему ответ неверный?", "почему ответ верный"),
+            ("Как работает экран?", "как работает 123"),
+            ("Открой Стим.", "открой с ним"),
+        ] {
+            assert!(!retry(candidate, preview), "{preview}");
+        }
+        assert!(!question_retry(
+            "Как устроен поезд?",
+            "как устроен повесть",
+            |s| s == "как устроен поезд"
+        ));
+        assert!(slower_question(&[]).is_empty());
+        assert_eq!(slower_question(&[0, 6, 0, -6, 0, 6]), [0, 5, 2, -3, -4, 1]);
+        assert_eq!(slower_question(&[i16::MIN, i16::MAX])[1], 21844);
+    }
+
+    #[test]
+    fn disputed_ending_requires_both_words_of_the_same_topic() {
+        use super::same_structure_topic;
+        let text = "Как устроены атомные станции?";
+        let preview = "как устроена атомные станции";
+        assert!(same_structure_topic(text, preview, |_| false));
+        assert!(!same_structure_topic(text, preview, |s| s == "как устроены атомные станции"));
+        assert!(same_structure_topic(
+            "Как устроена Солнечная система?",
+            "как устроен солнечная система",
+            |_| false
+        ));
+        for other in [
+            "как устроена атомная станция",
+            "как устроена не атомные станции",
+            "как устроена атомные электростанции",
+            "как устроена станции атомные",
+            "как устроена станции",
+            "как работают атомные станции",
+            "открой атомные станции",
+        ] {
+            assert!(!same_structure_topic(text, other, |_| false), "{other}");
+        }
+        for part in [
+            "не атом",
+            "в сети",
+            "лёд и",
+            "окно на экране",
+            "память ПК",
+            "память DDR",
+            "без сети",
+            "нет связи",
+            "для детей",
+            "или атом",
+            "едва земли",
+            "система 32",
+        ] {
+            assert!(
+                !same_structure_topic(
+                    &format!("как устроены {part}"),
+                    &format!("как устроена {part}"),
+                    |_| false
+                ),
+                "{part}"
+            );
+        }
+    }
+
+    #[test]
+    fn contrasts_keep_both_subjects_and_explicit_negation() {
+        use super::{agreed_question, same_structure_topic};
+        let sample = "Для чего нужен не телефон, а компьютер?";
+        let preview = "для чего нужен не телефон а компьютера";
+        let russian = "для чего нужен и телефон а компьютер";
+        assert!(super::confirmed_contrast(sample, preview, russian, |_| {
+            false
+        }));
+        assert!(!super::confirmed_contrast(
+            sample,
+            preview,
+            russian,
+            |key| key == russian
+        ));
+        assert!(!super::confirmed_contrast(
+            sample,
+            preview,
+            russian,
+            |key| key.ends_with("не телефон а компьютер")
+        ));
+        assert!(!super::confirmed_contrast(
+            sample,
+            "для чего нужен и телефон а компьютера",
+            russian,
+            |_| false
+        ));
+        assert!(!super::confirmed_contrast(
+            sample,
+            preview,
+            "для чего нужен и телефон а планшет",
+            |_| false
+        ));
+        let text = "Для чего нужен не компас, а магнит?";
+        let key = "для чего нужен не компас а магнит";
+        assert!(!agreed_question(text, key));
+        assert!(same_structure_topic(text, key, |_| false));
+        assert!(same_structure_topic(
+            text,
+            "для чего нужны не компас а магнит",
+            |_| false
+        ));
+        assert!(!same_structure_topic(text, key, |_| true));
+        for other in [
+            "для чего нужен компас и магнит",
+            "для чего нужен не компас а диск",
+            "для чего нужен не компас а",
+            "для чего нужен не компас а этот",
+            "для чего нужен не компас а новый",
+            "для чего нужен не компас а магнит и свет",
+            "для чего нужен не компас а не магнит",
+            "закрой не компас а магнит",
+        ] {
+            assert!(!same_structure_topic(text, other, |_| false));
+            assert!(!agreed_question(text, other));
+        }
+        for clipped in [
+            "зачем нужен не диск",
+            "зачем нужен не диск а этот",
+            "зачем нужен не диск а новый",
+            "зачем нужен не диск а открой стим",
+            "зачем нужны не батарейки а мои",
+            "зачем нужен не диск а включи",
+        ] {
+            assert!(!same_structure_topic(clipped, clipped, |_| false));
+            assert!(!agreed_question(clipped, clipped));
+        }
+    }
+
+    #[test]
+    fn structure_questions_preserve_the_entire_subject() {
+        use super::{agreed_question, same_structure_topic};
+        let agrees = |text, preview| same_structure_topic(text, preview, |_| false);
+        for text in [
+            "Как устроена память?",
+            "Как устроено радио?",
+            "Как устроены лёгкие?",
+            "Как работают наушники?",
+        ] {
+            assert!(agreed_question(text, &crate::custom_commands::key(text)));
+        }
+        for partial in [
+            "как устроена а",
+            "как устроены пк",
+            "как работают не",
+            "как устроено без",
+        ] {
+            assert!(!agreed_question(partial, partial));
+        }
+        assert!(!agrees("Как устроен без?", "как устроена без"));
+        assert!(agrees("Как устроен атом?", "как устроена атом"));
+        assert!(agrees("Для чего нужно зеркало?", "для чего нужны зеркало"));
+        assert!(agrees("Зачем нужны спутники?", "зачем нужна спутники"));
+        assert!(!agrees("Зачем нужна память?", "для чего нужен память"));
+        assert!(!agrees("Зачем нужен процессор?", "зачем нужен процесса"));
+        assert!(!agrees("Зачем нужен диск?", "зачем нужен не диск"));
+        assert!(!agrees("Зачем нужна эта?", "зачем нужен эта"));
+        assert!(!same_structure_topic(
+            "Зачем нужна память?",
+            "зачем нужен память",
+            |_| true
+        ));
+        assert!(agrees("Как устроены лёгкие?", "как устроена легкие"));
+        assert!(!same_structure_topic(
+            "Как устроен атом?",
+            "как устроена атом",
+            |s| s == "как устроен атом"
+        ));
+        for other in [
+            "как устроена там",
+            "как устроена атомная станция",
+            "как устроена не атом",
+            "как устроена атом сейчас",
+            "как устроены атомы",
+            "как устроится атом",
+            "как работает атом",
+            "как устроенной атом",
+            "открой атом",
+        ] {
+            assert!(!agrees("Как устроен атом?", other), "{other}");
+            assert!(!agrees(other, "как устроен атом"), "{other}");
+        }
+        assert!(!agrees("Как устроен ПК?", "как устроена пк"));
+        assert!(!agrees("Как устроен GPT?", "как устроена gpt"));
+        assert!(!agrees("Как устроен 123?", "как устроена 123"));
+    }
+
+    #[test]
     fn spoken_followup_requires_agreement_on_the_whole_question() {
         use super::agreed_question;
         for question in [
@@ -1900,6 +2365,32 @@ mod short_wake_tests {
         for other in ["Алекс", "лексика", "Легс", "Лекс, удали", "не Лекс", ""]
         {
             assert!(!isolated_name(other));
+        }
+        for prompt in [
+            "зачем нужна память",
+            "для чего нужна звуковая карта",
+            "зачем нужны облака",
+            "для чего нужен интернет",
+            "откуда берется свет",
+            "откуда берутся облака",
+        ] {
+            assert!(agreed_question(prompt, prompt), "{prompt}");
+        }
+        assert!(!agreed_question(
+            "Откуда берётся ветер?",
+            "откуда берется свет"
+        ));
+        for partial in [
+            "зачем нужна",
+            "откуда берутся",
+            "для чего нужен",
+            "зачем нужен не",
+            "зачем нужен не диск",
+            "для чего нужна звуковая",
+            "зачем нужен этот",
+            "откуда берется свет когда",
+        ] {
+            assert!(!agreed_question(partial, partial));
         }
         let prompt = "расскажи про океан";
         assert!(agreed_question("Расскажи про океан.", prompt));

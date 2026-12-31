@@ -23,6 +23,20 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// One idle Piper process for a pending phrase. No output device is opened.
+pub struct Preloaded<'a> {
+    piper: &'a Piper,
+    child: process::Process,
+    stdin: fs::File,
+    stdout: process::Output,
+}
+
+impl Preloaded<'_> {
+    pub fn speak_for_alignment(self, text: &str) -> AudioResult<Playback> {
+        self.piper.start(text, true, false, Some(self))
+    }
+}
+
 pub struct Piper {
     executable: PathBuf,
     voice: PathBuf,
@@ -80,39 +94,28 @@ impl Piper {
     }
 
     pub fn speak(&self, text: &str) -> AudioResult<Playback> {
-        self.start(text, false, false)
+        self.start(text, false, false, None)
     }
 
     /// Capture a bounded copy of the real Piper PCM for asynchronous word alignment.
     /// Playback begins immediately and never waits for the alignment consumer.
     pub fn speak_for_alignment(&self, text: &str) -> AudioResult<Playback> {
-        self.start(text, true, false)
+        self.start(text, true, false, None)
     }
 
     /// Synthesize one phrase into the bounded buffer without consuming it on the device.
     pub fn prepare(&self, text: &str, alignment: bool) -> AudioResult<Playback> {
-        self.start(text, alignment, true)
+        self.start(text, alignment, true, None)
     }
 
-    fn start(&self, text: &str, alignment: bool, held: bool) -> AudioResult<Playback> {
-        // The fixed-size request fits in the 4 KiB stdin pipe, including the newline.
-        if text.trim().is_empty() || text.len() > 3000 {
-            return Err(io::Error::other("Piper text must contain 1 to 3000 UTF-8 bytes").into());
-        }
-        let started = Instant::now();
-        let DeviceOutput {
-            stream,
-            state,
-            writer,
-            output_rate,
-            clock,
-        } = open_output(started, alignment, held)?;
+    /// Overlap voice loading with text generation. Drop to cancel without playback.
+    pub fn preload(&self) -> AudioResult<Preloaded<'_>> {
         let cwd = self
             .executable
             .parent()
             .ok_or_else(|| io::Error::other("invalid Piper path"))?;
         let espeak_data = cwd.join("espeak-ng-data");
-        let (child, mut stdin, mut stdout) = process::Process::start(
+        let (child, stdin, stdout) = process::Process::start(
             &self.executable,
             cwd,
             &[
@@ -128,6 +131,42 @@ impl Piper {
                 OsStr::new("0.05"),
             ],
         )?;
+        Ok(Preloaded {
+            piper: self,
+            child,
+            stdin,
+            stdout,
+        })
+    }
+
+    fn start(
+        &self,
+        text: &str,
+        alignment: bool,
+        held: bool,
+        preload: Option<Preloaded<'_>>,
+    ) -> AudioResult<Playback> {
+        // The fixed-size request fits in the 4 KiB stdin pipe, including the newline.
+        if text.trim().is_empty() || text.len() > 3000 {
+            return Err(io::Error::other("Piper text must contain 1 to 3000 UTF-8 bytes").into());
+        }
+        let started = Instant::now();
+        let DeviceOutput {
+            stream,
+            state,
+            writer,
+            output_rate,
+            clock,
+        } = open_output(started, alignment, held)?;
+        let Preloaded {
+            child,
+            mut stdin,
+            mut stdout,
+            ..
+        } = match preload {
+            Some(ready) if matches!(ready.child.try_wait(), Ok(None)) => ready,
+            _ => self.preload()?,
+        };
         let mut playback = Playback {
             stream: Some(stream),
             child,
@@ -173,6 +212,94 @@ impl Piper {
         }
         Ok(playback)
     }
+}
+
+#[cfg(test)]
+fn isolated_piper() -> AudioResult<Piper> {
+    let root = PathBuf::from(std::env::var("LEX_MODEL_TEST_ASSETS")?);
+    Piper::open(
+        &root.join("runtime/piper/piper.exe"),
+        &root.join("models/piper/ru_RU-denis-medium.onnx"),
+    )
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires isolated Piper assets, no output device"]
+fn windows_cancel_piper_during_first_phrase_and_restart() -> AudioResult<()> {
+    let piper = isolated_piper()?;
+    let cancel = |child: &mut process::Process| -> io::Result<u128> {
+        assert!(child.try_wait()?.is_none());
+        let start = Instant::now();
+        child.stop();
+        let elapsed = start.elapsed();
+        assert!(child.try_wait()?.is_some());
+        assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+        Ok(elapsed.as_micros())
+    };
+    for delay_ms in [0, 5, 50, 150, 350, 750] {
+        let mut loading = piper.preload()?;
+        thread::sleep(Duration::from_millis(delay_ms));
+        println!(
+            "loading delay_ms={delay_ms} cancel_us={}",
+            cancel(&mut loading.child)?
+        );
+    }
+    for wait_for_pcm in [false, true] {
+        let mut pending = piper.preload()?;
+        // Keep stdin open so the process is still live at cancellation.
+        writeln!(pending.stdin, "Первая фраза прервана.")?;
+        if wait_for_pcm {
+            pending.stdout.read_exact(&mut [0; 2048])?;
+        }
+        println!(
+            "first_pcm={wait_for_pcm} cancel_us={}",
+            cancel(&mut pending.child)?
+        );
+        drop(pending);
+
+        let mut next = piper.preload()?;
+        writeln!(next.stdin, "Проверка следующей фразы.")?;
+        drop(next.stdin);
+        let mut pcm = Vec::new();
+        next.stdout.read_to_end(&mut pcm)?;
+        assert!(pcm.len() > 16000 && pcm.iter().any(|&b| b != 0));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires isolated Piper assets, reads PCM without playback"]
+fn windows_preload_voice_pcm() -> AudioResult<()> {
+    let piper = isolated_piper()?;
+    for ahead in [false, true, true, false] {
+        let start = Instant::now();
+        let Preloaded {
+            mut stdin,
+            mut stdout,
+            child,
+            ..
+        } = piper.preload()?;
+        if ahead {
+            thread::sleep(Duration::from_millis(900));
+        }
+        let sent = if ahead { Instant::now() } else { start };
+        assert!(child.try_wait()?.is_none());
+        stdin.write_all("Лёд плавает на поверхности воды.\n".as_bytes())?;
+        drop(stdin);
+        let mut head = [0; 2048];
+        stdout.read_exact(&mut head)?;
+        let first_ms = sent.elapsed().as_millis();
+        let mut pcm = Vec::new();
+        stdout.read_to_end(&mut pcm)?;
+        assert!(pcm.len() > 16000 && pcm.iter().any(|&byte| byte != 0));
+        println!(
+            "ahead={ahead} first_ms={first_ms} total_ms={}",
+            sent.elapsed().as_millis()
+        );
+    }
+    Ok(())
 }
 
 impl Playback {
